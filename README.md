@@ -81,6 +81,7 @@ Built up in small steps, so each hardware or software unknown is proven on its o
 | `07_web_shuttle` | Sketch 06's ping-pong shuttle driven from a web page: joins home WiFi (DHCP, AP fallback), START/STOP button and a live speed slider. Waits for START (no auto-start); STOP decelerates and holds, START resumes | Tested on the boom: all features passed (START/STOP, resume, live speed slider). AP fallback path not confirmed. Needs its own `secrets.h` |
 | `08_web_boundaries` | Self-calibrating web shuttle: after boot it seeks both optical sensors to learn the working area (sensors can be moved between sessions), goes home at the end chosen by `HOME_AT_CW_END` in `config.h`, then the page offers START/STOP (a run sweeps between the ends), a live speed slider, RESET (seek the boundaries again) and HOME. Starts moving by itself after a 5 s countdown (`AUTO_CALIBRATE_ON_BOOT`) | Tested on the boom with the Adafruit TMC2209: homed and responded correctly to all commands. AP fallback path not confirmed. Needs its own `secrets.h` |
 | `09_boom_v1` | First production version, built from sketch 08. Seek speed 2000 Hz. Run speed range set as the time for a 180 degree move (fastest 2.5 s, slowest 6 s, default slowest), acceleration proportional to speed (`RAMP_TIME_S`). START sends the boom one leg in the current direction to the far boundary and stops there with the motor holding, then flips the direction flag; the next START goes back. STOP decelerates and holds, and START then resumes to the same end. HOME and RESET as in 08. STOP & DISABLE MOTOR button: decelerates on the ramp, then switches the driver off so the boom can be moved by hand; afterwards the page accepts only RESET (it forgets the boundaries and seeks both sensors again) | UNTESTED on hardware, only syntax-checked. The speeds are far above anything tested before; the current is set to 800 mA for the unloaded boom (untested). Needs its own `secrets.h` |
+| `10_boom_ramp` | Built from sketch 09 with a live ramp up/down timespan slider directly below the speed slider (`RAMP_TIME_MIN_S` = 0.4 s up to `RAMP_TIME_MAX_S` = 2.0 s, applied live via `/ramp?ms=...` and reflected in the estimated move time). Calibration stays at the minimum 0.4 s ramp, and STOP halt timeout scales with the active ramp | UNTESTED on hardware, only syntax-checked against stub headers. Needs its own `secrets.h` |
 
 The driver was switched to the Adafruit TMC2209 on 2026-11-19 and the motor runs. Sketches 04 to 09 still use the `TMC2208Stepper` class. All of them use 0.05 ohm, the real sense resistor value of the new board (04 to 08 changed from 0.11 on 2026-11-20). Sketches 01 to 08 have passed on hardware (08 on the Adafruit TMC2209). Only the access point fallback path in 03, 07 and 08 (used when the home network cannot be joined) is not confirmed.
 
@@ -96,7 +97,7 @@ Not yet written: absolute moves in degrees (go to angle, eased sweep over a set 
 
 ## WiFi credentials
 
-Your network name and passwords are not committed. Before building sketch 03 (and likewise 07, 08 and 09):
+Your network name and passwords are not committed. Before building sketch 03 (and likewise 07, 08, 09 and 10):
 
 ```
 cd sketches/03_wifi_ap_test
