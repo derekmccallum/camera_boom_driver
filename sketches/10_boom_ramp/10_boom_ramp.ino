@@ -753,7 +753,7 @@ static void processRequests() {
 const char PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Boom</title>
+<title>Boom (10)</title>
 <style>
   body { font-family: sans-serif; text-align: center; margin: 1.5em; }
   button { border: 0; border-radius: 0.3em; color: #fff; background: #888; }
@@ -773,7 +773,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
   #notice { color: #b71c1c; margin: 0.5em 0; }
   #info { color: #555; line-height: 1.5; }
 </style></head><body>
-<h1>Boom</h1>
+<h1>Boom (10)</h1>
 <div id="msg">Connecting...</div>
 <button id="go" disabled>...</button>
 <div id="row">
