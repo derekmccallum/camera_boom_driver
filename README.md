@@ -87,6 +87,11 @@ The driver was switched to the Adafruit TMC2209 on 2026-11-19 and the motor runs
 
 Not yet written: absolute moves in degrees (go to angle, eased sweep over a set duration), the two physical buttons, the rest of the web UI (go to angle, presets, jog) and a hardware e-stop with firmware support. Sketches 06 and 07 already home to the CW limit and shuttle between the sensors.
 
+### Coding toolset
+
+- **Sketches 01 to 09:** OpenCode with Claude-Sonnet5.5
+- **Sketch 10:** Google Antigravity with Gemini 4 (High)
+
 ## Setup
 
 - Arduino IDE 2.x with the **esp32 by Espressif Systems** board package. Pin the core version once a combination works; libraries lag behind new cores.
