@@ -58,18 +58,32 @@
 // Open that address, or http://boom.local (mDNS: fine on macOS/iOS, often not
 // on Android).
 //
-// Libraries: TMCStepper, FastAccelStepper (Arduino Library Manager). WiFi,
-// WebServer and ESPmDNS ship with the ESP32 core.
+// Libraries: TMCStepper, FastAccelStepper, ElegantOTA v3.x (standard WebServer
+// mode: leave ELEGANTOTA_USE_ASYNC_WEBSERVER at 0) (Arduino Library Manager).
+// WiFi, WebServer, ESPmDNS and Update ship with the ESP32 core.
 
 #include <atomic>
 #include <math.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <Update.h>
+#include <ElegantOTA.h>
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
 #include "config.h"
 #include "secrets.h"
+
+// OTA web update credentials (/update) live in secrets.h (gitignored; placeholders
+// are in secrets.example.h).
+constexpr char OTA_AUTH_USER[] = OTA_USER;
+constexpr char OTA_AUTH_PASS[] = OTA_PASSWORD;
+
+// Placeholder password from secrets.example.h. OTA stays OFF while either
+// credential is empty or the password is still the placeholder. The username
+// ("admin" is fine) is not a secret, so it is not checked against a placeholder.
+constexpr char OTA_PLACEHOLDER_PASS[] = "change-ota-password";
+static bool otaEnabled = false;  // set once in setup()
 
 TMC2208Stepper driver(&Serial2, R_SENSE);
 FastAccelStepperEngine engine;
@@ -143,6 +157,7 @@ std::atomic<bool> resetRequested(false);
 std::atomic<bool> disableRequested(false);
 std::atomic<uint32_t> legSpeedHz(LEG_SPEED_DEFAULT_HZ);
 std::atomic<uint32_t> rampTimeMs(RAMP_TIME_DEFAULT_MS);
+std::atomic<bool> otaActive(false);
 
 // Motion state machine, only touched by loop().
 AfterStop afterStop = AS_NONE;
@@ -731,6 +746,14 @@ static void doDisable() {
 static void processRequests() {
   // STOP & DISABLE acts at once, in any state (even while a sensor trip is being handled).
   if (disableRequested.exchange(false)) doDisable();
+  // Refuse all motion/calibration commands while an OTA update is in progress.
+  if (otaActive.load()) {
+    stopRequested.store(false);
+    homeRequested.store(false);
+    startRequested.store(false);
+    resetRequested.store(false);
+    return;
+  }
   // Disabled: only RESET is accepted. Everything else is dropped.
   if (state == S_DISABLED) {
     stopRequested.store(false);
@@ -772,6 +795,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
   #msg { font-size: 1.3em; margin: 1em 0; min-height: 2.6em; }
   #notice { color: #b71c1c; margin: 0.5em 0; }
   #info { color: #555; line-height: 1.5; }
+  #ver { color: #777; font-size: 0.8em; line-height: 1.5; margin-top: 2em; white-space: pre-line; }
 </style></head><body>
 <h1>Boom (10)</h1>
 <div id="msg">Connecting...</div>
@@ -791,6 +815,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
 </div>
 <div id="notice"></div>
 <div id="info"></div>
+<div id="ver"></div>
 <script>
 var st = null, draggingSpeed = false, draggingRamp = false;
 var go = document.getElementById('go'), msg = document.getElementById('msg');
@@ -906,6 +931,12 @@ ramp.addEventListener('change', function () {
   fetch('/ramp?ms=' + ramp.value).then(function () { draggingRamp = false; poll(); },
                                        function () { draggingRamp = false; });
 });
+function loadVersions() {
+  fetch('/version').then(function (r) { return r.text(); })
+    .then(function (t) { document.getElementById('ver').textContent = t; })
+    .catch(function () { setTimeout(loadVersions, 3000); });
+}
+loadVersions();
 setInterval(poll, 500);
 poll();
 </script></body></html>
@@ -940,6 +971,29 @@ static void sendStatus() {
 }
 
 static void handleRoot()  { server.send_P(200, "text/html", PAGE); }
+
+// Versions shown at the bottom of the page (fetched once from /version).
+// The ESP32 core and TMCStepper versions come from the libraries' own macros.
+// ElegantOTA and FastAccelStepper define no version macro: these two strings are
+// typed by hand, so update them when the installed library changes.
+constexpr char SKETCH_NUMBER[]          = "10";
+constexpr char ELEGANTOTA_VERSION_STR[] = "4.0.0";
+constexpr char FASTACCEL_VERSION_STR[]  = "2.0.1";
+
+static void handleVersion() {
+  char buf[512];
+  snprintf(buf, sizeof(buf),
+           "Sketch %s, built %s %s\n"
+           "esp32 core %s, ESP-IDF %s, %s rev %d\n"
+           "ElegantOTA %s, TMCStepper %d.%d.%d, FastAccelStepper %s",
+           SKETCH_NUMBER, __DATE__, __TIME__,
+           ESP_ARDUINO_VERSION_STR, ESP.getSdkVersion(), ESP.getChipModel(), (int)ESP.getChipRevision(),
+           ELEGANTOTA_VERSION_STR,
+           (TMCSTEPPER_VERSION >> 16) & 0xFF, (TMCSTEPPER_VERSION >> 8) & 0xFF, TMCSTEPPER_VERSION & 0xFF,
+           FASTACCEL_VERSION_STR);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", buf);
+}
 static void handleStart() { startRequested.store(true); sendStatus(); }
 static void handleStop()  { stopRequested.store(true);  sendStatus(); }
 static void handleHome()  { homeRequested.store(true);  sendStatus(); }
@@ -976,11 +1030,121 @@ static void handleRamp() {
   sendStatus();
 }
 
+// ---- OTA ----
+
+// (Defined here, not next to the constants at the top: the Arduino preprocessor
+// inserts function prototypes before the first function, which must come after
+// the enum types.)
+static bool otaCredentialsValid() {
+  if (OTA_AUTH_USER[0] == '\0' || OTA_AUTH_PASS[0] == '\0') return false;
+  if (strcmp(OTA_AUTH_PASS, OTA_PLACEHOLDER_PASS) == 0) return false;
+  return true;
+}
+
+// OTA is permitted only when the motor is stopped and disabled (not moving,
+// not holding/enabled, and not counting down to auto-calibration).
+static bool isMotorSafeForOta() {
+  State s = state;
+  bool safeState = (s == S_IDLE || s == S_DISABLED || s == S_STOPPED ||
+                    s == S_FAULT || s == S_DRIVER_FAIL);
+  if (!safeState) return false;
+  if (stepper && stepper->isRunning()) return false;
+  return true;
+}
+
+// Gatekeeper for /update and /ota/*. It claims EVERY such request (the WebServer
+// picks one handler per request, before the request headers are read, so the
+// credentials can only be checked inside handle()/upload()). Per request:
+//   1. HTTP Basic Auth (OTA_AUTH_USER / OTA_AUTH_PASS), independent of
+//      ElegantOTA's own auth: 401 + login prompt on failure.
+//   2. Motor-safety check: 409 if the motor is moving, enabled or counting down.
+//   3. Otherwise forward to the next handler in the chain that accepts the
+//      request, i.e. ElegantOTA's own route (registered after this handler).
+// Uploads are dropped (and the request then answered 401/409 by handle()) unless
+// both checks pass.
+class OtaGuardHandler : public RequestHandler {
+  static bool isOtaUri(const String &uri) {
+    return uri == "/update" || uri.startsWith("/ota/");
+  }
+
+public:
+  bool canHandle(HTTPMethod method, const String &uri) override {
+    (void)method;
+    return isOtaUri(uri);
+  }
+  bool canHandle(WebServer &srv, HTTPMethod method, const String &uri) override {
+    (void)srv;
+    return canHandle(method, uri);
+  }
+  bool canUpload(const String &uri) override {
+    return isOtaUri(uri);
+  }
+  bool canUpload(WebServer &srv, const String &uri) override {
+    (void)srv;
+    return canUpload(uri);
+  }
+  bool handle(WebServer &srv, HTTPMethod requestMethod, const String &requestUri) override {
+    if (!srv.authenticate(OTA_AUTH_USER, OTA_AUTH_PASS)) {
+      srv.requestAuthentication();
+      return true;
+    }
+    if (!isMotorSafeForOta()) {
+      srv.send(409, "text/plain",
+               "OTA refused: motor is moving or enabled (state: " +
+               String(STATE_NAMES[state]) +
+               "). Press STOP & DISABLE MOTOR on the main page first.");
+      return true;
+    }
+    for (RequestHandler *h = next(); h; h = h->next()) {
+      if (h->canHandle(srv, requestMethod, requestUri)) {
+        return h->process(srv, requestMethod, requestUri);
+      }
+    }
+    return false;  // no such OTA route: the server answers 404
+  }
+  void upload(WebServer &srv, const String &requestUri, HTTPUpload &up) override {
+    // Unauthenticated or unsafe: discard the data; handle() sends the 401/409.
+    if (!srv.authenticate(OTA_AUTH_USER, OTA_AUTH_PASS)) return;
+    if (!isMotorSafeForOta()) return;
+    for (RequestHandler *h = next(); h; h = h->next()) {
+      if (h->canUpload(srv, requestUri)) {
+        h->upload(srv, requestUri, up);
+        return;
+      }
+    }
+  }
+};
+static OtaGuardHandler otaGuardHandler;
+
+static void onOtaStart() {
+  if (!isMotorSafeForOta()) {
+    Serial.println("OTA refused in onStart: motor is moving or enabled.");
+    Update.abort();
+    otaActive.store(false);
+    return;
+  }
+  otaActive.store(true);
+  if (stepper) stepper->disableOutputs();
+  digitalWrite(PIN_EN, HIGH);
+  Serial.println("OTA update started (motor disabled).");
+}
+
+static void onOtaEnd(bool success) {
+  otaActive.store(false);
+  if (success) {
+    Serial.println("OTA update finished successfully. Rebooting...");
+  } else {
+    Serial.println("OTA update failed or aborted.");
+  }
+}
+
 // The web server lives in its own task so that serving a page never delays the
-// limit sensor checks in loop(). It is the only code that touches `server`.
+// limit sensor checks in loop(). It is the only code that touches `server` and
+// `ElegantOTA`.
 static void webTask(void *) {
   for (;;) {
     server.handleClient();
+    if (otaEnabled) ElegantOTA.loop();
     vTaskDelay(1);
   }
 }
@@ -1113,6 +1277,7 @@ void setup() {
 
   server.on("/", handleRoot);
   server.on("/status", sendStatus);
+  server.on("/version", handleVersion);
   server.on("/start", handleStart);
   server.on("/stop", handleStop);
   server.on("/home", handleHome);
@@ -1120,8 +1285,22 @@ void setup() {
   server.on("/disable", handleDisable);
   server.on("/speed", handleSpeed);
   server.on("/ramp", handleRamp);
+  if (otaCredentialsValid()) {
+    // The guard must be added BEFORE ElegantOTA.begin(): it forwards to the
+    // handlers registered after it.
+    server.addHandler(&otaGuardHandler);
+    ElegantOTA.setAuth(OTA_AUTH_USER, OTA_AUTH_PASS);  // second layer; the guard does not rely on it
+    ElegantOTA.begin(&server);
+    ElegantOTA.onStart(onOtaStart);
+    ElegantOTA.onEnd(onOtaEnd);
+    otaEnabled = true;
+    Serial.println("OTA enabled at /update (HTTP Basic Auth required).");
+  } else {
+    Serial.println("WARNING: OTA is DISABLED. OTA_USER / OTA_PASSWORD in secrets.h are");
+    Serial.println("empty, or the password is still the secrets.example.h placeholder. Set real values and re-flash by USB.");
+  }
   server.begin();
-  xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(webTask, "web", 12288, nullptr, 1, nullptr, 0);
 
   if (state != S_DRIVER_FAIL) {
     Serial.println();
@@ -1163,7 +1342,7 @@ void loop() {
 
   switch (state) {
     case S_BOOT_WAIT:
-      if (millis() - bootWaitStartMs >= BOOT_CALIBRATE_DELAY_MS) startCalibration();
+      if (!otaActive.load() && millis() - bootWaitStartMs >= BOOT_CALIBRATE_DELAY_MS) startCalibration();
       break;
 
     case S_MOVING:

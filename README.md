@@ -111,6 +111,130 @@ cp secrets.example.h secrets.h     # then edit secrets.h
 
 `secrets.h` holds `WIFI_SSID`, `WIFI_PASSWORD` and `AP_PASSWORD` (for the fallback access point) and is gitignored. The ESP32 only joins 2.4 GHz networks. The serial monitor prints the DHCP address it received; `http://boom.local` also works where mDNS is supported.
 
+## Firmware updates (OTA) and recovery
+
+Sketch `10_boom_ramp` can take new firmware over WiFi from a browser, using ElegantOTA on the same web server as the control page (port 80). Sketches 01 to 09 have no OTA. Status: OTA was enabled on the board with real credentials (user-confirmed 2026-11-30). A complete firmware upload, the 401 for a wrong password and the 409 refusal below are not yet recorded as tested on hardware.
+
+**Safety first.** Read [Reboot and auto-calibration](#reboot-and-auto-calibration) before the first update: with the default `AUTO_CALIBRATE_ON_BOOT = true` the boom starts moving by itself shortly after the board reboots.
+
+### Requirements
+
+- The first copy of sketch 10 must go on **over USB**; OTA cannot install itself.
+- `secrets.h` (copied from `secrets.example.h`, gitignored) needs `OTA_USER` and `OTA_PASSWORD` as well as `WIFI_SSID`, `WIFI_PASSWORD` and `AP_PASSWORD`. OTA is **switched off** (nothing is registered, `/update` answers `404 Not found: /update`, and the serial monitor prints `WARNING: OTA is DISABLED...`) when `OTA_USER` or `OTA_PASSWORD` is empty or `OTA_PASSWORD` is still the placeholder from `secrets.example.h`. The username is not checked against a placeholder. If either macro is missing from `secrets.h` the sketch does not compile. After fixing `secrets.h`, re-flash over USB.
+- Libraries (Library Manager): TMCStepper, FastAccelStepper and **ElegantOTA** in its standard synchronous WebServer mode. Do not define `ELEGANTOTA_USE_ASYNC_WEBSERVER` (the default is 0). Last compiled against esp32 core 3.3.12, ElegantOTA 4.0.0, TMCStepper 0.7.3 and FastAccelStepper 2.0.1; other versions are untested. (The comment at the top of `10_boom_ramp.ino` still says ElegantOTA v3.x.)
+- Partition scheme with **two OTA app slots**: the Arduino IDE default for ESP32 Dev Module, "Default 4MB with spiffs (1.2MB APP/1.5MB SPIFFS)", has two 1.25 MB slots. The sketch was about 1.05 MB (80% of a slot) when last built. Schemes without a second app slot (for example "No OTA") cannot take an OTA update.
+- The board and your computer or tablet on the same network. The board first tries to join your home WiFi (`WIFI_SSID`, 15 s timeout). If it cannot, and `ENABLE_AP_FALLBACK` is true, it starts its own access point named `BoomCtrl` (WPA2, password `AP_PASSWORD`, at least 8 characters) and the address is normally `192.168.4.1`. The AP fallback has not been confirmed on hardware.
+
+### Update steps
+
+1. Build the app binary: Arduino IDE 2.x, **Sketch > Export Compiled Binary**. The files appear in a `build/<board>/` folder inside the sketch folder, normally `sketches/10_boom_ramp/build/esp32.esp32.esp32/` (`build/` is gitignored; check the IDE output pane if yours differs). Upload `10_boom_ramp.ino.bin`. Do **not** upload the `.merged.bin`, `.bootloader.bin` or `.partitions.bin` files: those are for USB recovery only.
+2. Get the board into an OTA-safe state (see [When an update is refused](#when-an-update-is-refused)). On the control page press **STOP & DISABLE MOTOR**.
+3. Find the address: the serial monitor (115200 baud) prints `Connected. DHCP address: http://...` at boot, or try `http://boom.local` (fine on macOS and iOS, often not on Android). On the fallback access point use `http://192.168.4.1`.
+4. Open `http://<board-ip>/update` and log in with `OTA_USER` / `OTA_PASSWORD` when the browser asks.
+5. Leave the mode on **Firmware** (there is no filesystem image), choose the `10_boom_ramp.ino.bin` file and upload. Keep the page open until it reports success.
+6. The board reboots by itself about 2 s after a successful upload. Wait for it to reappear on the network.
+
+### When an update is refused
+
+Every request to `/update` and `/ota/*` (any method, including the upload itself) is checked in this order:
+
+1. **HTTP Basic Auth** with `OTA_USER` / `OTA_PASSWORD`. If it fails the board answers **401** and the browser shows a login prompt. This applies whatever the motor is doing.
+2. **Motor-safety check.** If the motor is not stopped and disabled the board answers **409** with `OTA refused: motor is moving or enabled (state: <STATE>). Press STOP & DISABLE MOTOR on the main page first.`
+
+OTA is allowed only in these states, and only while the stepper is not running:
+
+| State | How you get there |
+|---|---|
+| `DISABLED` | Press **STOP & DISABLE MOTOR** on the web page (it decelerates on the ramp first, then switches the driver off) |
+| `IDLE` | Press **STOP** during the 5 s boot countdown (or boot with `AUTO_CALIBRATE_ON_BOOT = false`): motor disabled, not calibrated |
+| `STOPPED` | Serial monitor `d` (hard stop and disable) |
+| `FAULT`, `DRIVER_FAIL` | Latched faults; the motor is disabled |
+
+Refused states: `BOOT_WAIT` (the countdown), `CAL_FAR`, `CAL_MEASURE`, `MOVING`, `STOPPING`, `HALTING`, `READY` and `HALTED` (the last two hold the motor enabled). When the update starts, the firmware also disables the driver and ignores START, HOME, RESET and STOP until the update has ended.
+
+### Reboot and auto-calibration
+
+> **WARNING: the boom moves by itself after an OTA update.** ElegantOTA reboots the board about 2 s after a successful upload. Nothing in the sketch skips start-up after an OTA reboot, so it behaves exactly like a power-up: it connects to WiFi (up to 15 s), then, because `AUTO_CALIBRATE_ON_BOOT` is `true` in `config.h`, counts down `BOOT_CALIBRATE_DELAY_MS` (5 s) and **starts moving without any button press**: it seeks the far sensor, measures the travel to the home sensor at `SEEK_SPEED_HZ` (2000 Hz) and goes home. The previous calibration is lost. Keep the boom area clear and the e-stop in reach before you press upload. To cancel, press **STOP** on the page (or send `s`) during the countdown. Set `AUTO_CALIBRATE_ON_BOOT = false` in `config.h` before building if you want the board to wait for RESET instead (that is a source change, made over USB or in the next build).
+
+### Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| `/update` shows `Not found: /update` | OTA is disabled. Check the boot log for the `WARNING: OTA is DISABLED` line; set real `OTA_USER` / `OTA_PASSWORD` in `secrets.h` and re-flash over USB |
+| Browser keeps asking for a login | Wrong `OTA_USER` / `OTA_PASSWORD` (the board answers 401). Use the values in the `secrets.h` the running firmware was built with |
+| `409 OTA refused: motor is moving or enabled` | Press **STOP & DISABLE MOTOR** and retry; see the state table above |
+| Cannot reach the board | Check the address in the serial monitor; try `http://boom.local`; check you are on the same 2.4 GHz network, or join `BoomCtrl` and use `http://192.168.4.1` |
+| Upload fails straight away | Check the partition scheme has two OTA slots, and that you chose the app `10_boom_ramp.ino.bin`, not a merged or bootloader file |
+| Upload stops half-way (WiFi drop) | Retry. An update writes to the spare app slot, so a failed upload leaves the running firmware in place |
+| Boom starts moving after an upload | Expected: see [Reboot and auto-calibration](#reboot-and-auto-calibration) |
+| Board does not boot, or OTA is no longer reachable | Recover over USB (below) |
+| esptool cannot write, or flashing fails although the chip connects | See [Flash write protection](#flash-write-protection) |
+
+### USB recovery
+
+Use USB whenever OTA is disabled, the new firmware does not boot, or the board is unreachable. Close the serial monitor first. If the upload hangs on `Connecting...`, hold the BOOT button until it starts.
+
+**Arduino IDE route.** Board **ESP32 Dev Module**, partition scheme **Default 4MB with spiffs**, upload speed **115200** (921600 failed on this CH340 board), pick the port (macOS `/dev/cu.usbserial-8410` here; on Linux and ChromeOS usually `/dev/ttyUSB0`), then **Upload**. `secrets.h` must exist in the sketch folder.
+
+**Manual esptool route.** Export the binaries as above, then run esptool from the folder holding them. The esptool that the esp32 core installs is version 5.x (5.3.1 with core 3.3.12), whose commands use hyphens. Its location differs by system:
+
+```
+# macOS
+ESPTOOL=~/Library/Arduino15/packages/esp32/tools/esptool_py/5.3.1/esptool
+CORE=~/Library/Arduino15/packages/esp32/hardware/esp32/3.3.12
+PORT=/dev/cu.usbserial-8410
+
+# Linux and ChromeOS (Linux container; share the USB serial device with it first)
+ESPTOOL=~/.arduino15/packages/esp32/tools/esptool_py/5.3.1/esptool
+CORE=~/.arduino15/packages/esp32/hardware/esp32/3.3.12
+PORT=/dev/ttyUSB0
+```
+
+The simplest recovery is the single merged image, which contains the bootloader, partition table, `boot_app0` and the app, written at offset 0x0:
+
+```
+"$ESPTOOL" --chip esp32 --port "$PORT" --baud 115200 write-flash \
+  --flash-mode dio --flash-freq 80m --flash-size 4MB \
+  0x0 10_boom_ramp.ino.merged.bin
+```
+
+Or write the parts separately, at the offsets of the default partition table (the same offsets the IDE uses):
+
+```
+"$ESPTOOL" --chip esp32 --port "$PORT" --baud 115200 write-flash \
+  --flash-mode dio --flash-freq 80m --flash-size 4MB \
+  0x1000  10_boom_ramp.ino.bootloader.bin \
+  0x8000  10_boom_ramp.ino.partitions.bin \
+  0xe000  "$CORE/tools/partitions/boot_app0.bin" \
+  0x10000 10_boom_ramp.ino.bin
+```
+
+`boot_app0.bin` comes from the esp32 core, not from the export folder. Writing these regions does not touch the `nvs` partition (0x9000); `"$ESPTOOL" --chip esp32 --port "$PORT" erase-flash` wipes everything, so use it only if you mean to.
+
+### Flash write protection
+
+If the whole flash chip is write-protected, writes fail even though the board connects and responds. Read the flash status register:
+
+```
+"$ESPTOOL" --chip esp32 --port "$PORT" read-flash-status --bytes 2
+```
+
+A value of **0x4200** means the whole flash is protected (the 0x4000 bit in the upper status byte is the flash's complement-protect bit; 0x0200 is the quad-enable bit; this layout can differ between flash chips). Clear the protection and keep quad-enable:
+
+```
+"$ESPTOOL" --chip esp32 --port "$PORT" write-flash-status --bytes 2 --non-volatile 0x0200
+```
+
+Then **power-cycle** the board (unplug USB and the supply, plug them back in) and read the status again to confirm it now reads **0x0200**. `--non-volatile` writes bits that persist across power cycles, so do not change the value. Then repeat the flash.
+
+### Security notes
+
+- The login is HTTP Basic Auth over plain HTTP: the username and password cross the network unencrypted, so anyone on the same WiFi (or listening on the access point) can read them. Use a password you use nowhere else, and treat the home network as trusted.
+- There is no limit on wrong-password attempts, and uploaded firmware is not signed or verified. Anyone who knows the password can replace the firmware on a controller that drives a motor at head height.
+- `OTA_USER`, `OTA_PASSWORD`, `WIFI_PASSWORD` and `AP_PASSWORD` are compiled into the firmware as plain text. Do not share or publish the exported `.bin` or `.merged.bin` files, and never commit `secrets.h`.
+- The guard checks the login itself, before the motor check, on `/update` and on every `/ota/*` route including the upload. ElegantOTA's own login is also left on as a second layer.
+- OTA, like the rest of the web page, needs a working WiFi link. Neither is an emergency stop: keep the hardware e-stop (see Safety).
+
 ## Safety
 
 The boom swings at head height. A hardware e-stop that cuts the motor supply must work independently of the firmware and WiFi. Never connect or disconnect the motor while the driver is powered. Treat all ratio, torque and current figures as estimates until calibrated on the real arm.

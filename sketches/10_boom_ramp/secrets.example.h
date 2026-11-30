@@ -8,3 +8,7 @@
 // Fallback access point password (used only if the home network can't be joined).
 // WPA2 needs 8 or more characters.
 #define AP_PASSWORD   "change-me-1234"
+
+// OTA web update page credentials (/update).
+#define OTA_USER      "admin"
+#define OTA_PASSWORD  "change-ota-password"
