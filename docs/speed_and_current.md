@@ -65,6 +65,64 @@ A STOP, a HOME, a STOP & DISABLE and a speed change all use the same ramp rule (
 - `MAX_SEEK_STEPS = 36000`: calibration faults if a sensor is not found within this many steps (about 250 degrees at the estimated ratio). At 2000 Hz that is at most 18 s per leg.
 - `MIN_TRAVEL_STEPS = 800`, `LEAVE_MAX_STEPS = 2 x 3200`, `ERROR_REZERO_STEPS = 50`, `HALT_TIMEOUT_MS = 3000` as in sketch 08.
 
+## Sketch 11: handheld feel (UNTESTED on hardware; compiles)
+
+Sketch 11 is sketch 10 plus a web slider, **Handheld feel**, 0 to 100 % in steps of 5, default 0 = off. At 0 nothing extra is sent to the stepper, so a move is identical to sketch 10. Above 0, during RUN moves only (not HOME, calibration or back-off), the cruise speed command becomes `base x (1 + depth x env x m(t))`, where `base` is the speed slider, `depth` = `SHAKE_DEPTH_MAX` x slider / 100, `env` is a smooth 0 to 1 envelope and `m(t)` is a random signal in [-1, 1] with zero mean. Everything is in `config.h` (block "Handheld feel") and `shake.h`; `tools/shake_sim` tests it on the host.
+
+| Parameter (`config.h`) | Value | Meaning |
+|---|---|---|
+| `SHAKE_DEPTH_MAX` | 0.35 | Peak variation at 100 %, +/-35 % of the base speed. My simulation gives an SD of about 11 % of the base speed at 100 %, not the 15 % you guessed: raise it if you want more |
+| `SHAKE_UPDATE_MS` | 50 | Speed command update interval (loop() only). Between updates the stepper is not touched |
+| `SHAKE_SLOW_*` | weight 0.8, new target every 0.8 to 2.0 s, tau 0.5 s, sd 0.5 | The slow wander. Targets are clipped Gaussian values (clip +/-1), followed through a first-order low-pass |
+| `SHAKE_FAST_*` | weight 0.2, new target every 0.15 to 0.40 s, tau 0.1 s, sd 0.5 | The quicker unsteadiness. The sd of 0.5 is my choice; the brief gave none |
+| `SHAKE_DEPTH_CHANGE_TIME_S` | 1.0 | The depth follows the slider no faster than `SHAKE_DEPTH_MAX` per second |
+| `SHAKE_SLEW_FRACTION` | 0.5 | The command changes by at most 0.5 x acceleration x dt per update |
+| `SHAKE_BRAKE_SAFETY` | 0.9 | The command never exceeds 0.9 x sqrt(2 x accel x remaining steps) |
+| `SHAKE_FLOOR_FRACTION`, `SHAKE_FLOOR_MIN_HZ` | 0.3, 500 | The command never goes below max(30 % of base, 500 Hz) |
+| `SHAKE_MIN_MOVE_RAMPS` | 2.0 | A move shorter than 2 ramp distances (ramp distance = base^2 / (2 x accel) = base x ramp time / 2) has no full trapezoid and is not shaken |
+| `SHAKE_END_FADE_NEAR_RAMPS`, `_FAR_RAMPS` | 1.3, 3.0 | `env` falls from 1 (3 ramp distances from the target) to 0 (1.3 ramp distances), so the last stretch is the same as with no shake. `env` also rises from 0 to 1 over the first ramp distance, so a start looks the same as in sketch 10 |
+
+### What I found in FastAccelStepper 2.0.1 (read from the installed source)
+
+- **The acceleration setting is never touched by the shake.** Only `setSpeedInHz()` and `applySpeedAcceleration()` are called. `setSpeedInHz()` changes only the cruise speed target; it does not move the target position or the ramp state.
+- **moveTo() braking is planned from the speed the motor is actually at, not from the speed target.** The ramp generator keeps `performed_ramp_up_steps` (the steps needed to stop at the current speed, v = sqrt(2 a s)) and compares it with the remaining steps (`RampControl.cpp`, `_getNextCommand`). Remaining equal to it: DECELERATE (the final brake, at the acceleration setting, whatever the speed target says). Remaining greater: accelerate, coast or decelerate towards the target speed. Remaining smaller: REVERSE, i.e. decelerate to rest past the target and come back.
+- **A speed change mid-move is followed at the acceleration setting** (up: ACCELERATE along the ramp curve; down: DECELERATE along it). While it follows the ramp curve, remaining minus braking steps never goes negative: acceleration is clipped near the end (half of the remaining margin when it is under 512 steps), and coasting is cut short so the final brake starts exactly on the equality. So a speed command that rises near the end cannot make the move overshoot, as long as the acceleration setting stays the same.
+- **The only ways to reach the REVERSE (overshoot) branch** are changing the acceleration mid-move (`recalc_ramp_steps` recomputes the braking steps from the current speed with the new acceleration; a lower acceleration gives more braking steps) or `forceStop()`. The shake never changes the acceleration. **This already applies to sketch 10: moving the speed or ramp slider to a lower speed, or a longer ramp, within the last one or two ramp distances of a RUN or HOME move can make the stepper overshoot the target and come back. The target is only END_MARGIN_STEPS (100) from a sensor, so a sensor can trip. Not new in sketch 11 and not changed there.**
+- `getCurrentPosition()` leads the step pin and the queue can hold up to 32 commands; `getPositionAfterCommandsCompleted()` is the ramp generator's own view and is what the sketch uses for the distance to the target. A speed command reaches the pins after the queued commands (not measured; probably tens of milliseconds at high speed). The host simulation has no such pipeline.
+
+### The invariants and how they are met
+
+1. The acceleration setting stays `accelFor(base, ramp)` all move long (only the speed is sent). The speed or ramp slider still changes it exactly as in sketch 10.
+2. The command is slew-limited to 0.5 x acceleration. **Exception, found while writing this: the braking ceiling (3) has priority.** Riding a ceiling of 0.9 x sqrt(2 a r) needs the command to fall at up to 0.81 a, which is more than 0.5 a, so both cannot hold in the last stretch. I let the ceiling win, because the stepper already brakes at 1.0 a at the end of every sketch 10 move. Holding 0.5 a there would start the slowdown about twice as far from the end (ceiling sqrt(a r)) and add roughly 0.4 ramp times to every shaken move. In the simulation the ceiling cuts only within about 1.2 ramp distances of the target, and the largest command drop it forces is 0.91 a x dt. Everywhere else the slew limit holds.
+3. The command never exceeds the braking ceiling at the distance left (floor wins where the ceiling is lower, which only happens in the last few steps, when the stepper is already in its final brake). The ceiling cuts the command from about 1.23 ramp distances out, even at 5 %, so the last stretch of a shaken move is a little gentler and longer than sketch 10's. The mean slowdown is +1.0 % at 5 %.
+4. `env` is 0 at the start and fades in over the first ramp distance.
+5. The shake runs only while the state is MOVING with purpose RUN. STOP, STOP & DISABLE, HOME, a sensor trip, a new move and arrival all switch it off (`shakeMove.end()`), and `startMoveTo()` always sets the plain base speed first.
+6. Moves under 2 ramp distances are not shaken.
+7. `applyMotionParams()` keeps the speed slider's value (`appliedBaseHz`) and the speed command sent to the stepper (`appliedCmdHz`) apart. While the shake is active a slider change only updates the acceleration there; `shakeUpdate()` then slews the command to the new base.
+8. At 0 % the generator never asks to send a speed (checked in the simulation: zero commands, same move time to the millisecond).
+
+### Simulation results (`tools/shake_sim`, 3000 random cases per level, base 4571 to 12189 Hz, ramp 0.4 to 2.0 s)
+
+| Slider | SD of speed / base (mid-move) | Mean move time vs no shake | 95th percentile | Worst | Fastest |
+|---|---|---|---|---|---|
+| 5 % | 0.6 % | +1.0 % | +2.2 % | +2.6 % | -0.7 % |
+| 25 % | 2.8 % | +1.0 % | +2.4 % | +4.0 % | -3.4 % |
+| 50 % | 5.6 % | +1.1 % | +3.8 % | +8.4 % | -6.7 % |
+| 75 % | 8.4 % | +1.2 % | +5.5 % | +13.1 % | -10.1 % |
+| 100 % | 11.1 % | +1.3 % | +7.4 % | +18.1 % | -13.3 % |
+
+(Full 180 degree sweeps, estimated 142.2 steps/degree.) The mean slowdown is about +1.0 % at any level, from the braking ceiling shaping the last stretch, plus about +0.3 % at 100 %. I think that extra comes from clamping the upward excursions at `LEG_SPEED_MAX_HZ` at the fast end of the speed slider (+1.7 % mean in the fast third of the speed range at 100 %, +0.9 % in the slow third), but I did not isolate it. Individual moves vary a lot more than the mean: at 100 % one move in twenty is more than 7 % slower and the fastest is 13 % faster, which is the intended take-to-take variation. The model is a trapezoid with braking, not the real stepper.
+
+### Risks (sketch 11)
+
+- **Not run on hardware.** The sketch compiles for the ESP32 (core 3.3.12, 2026-12-02) and `shake.h` is host-tested, but nothing has run on the real stepper.
+- **The feel is a first guess.** The numbers were not tuned by eye. At 100 % the SD of the speed is about 11 % of the base, below the +/-15 % you expected.
+- **Torque and speed headroom.** Speed excursions of up to +35 % at the fast end of the speed slider are clamped at `LEG_SPEED_MAX_HZ` (12189 Hz, estimated 229 rpm), which is itself untested loaded on a 12 V supply (see Risks above). The acceleration is the base's, so the motor never sees more than the sketch 10 acceleration, but the commanded speed in the middle of a move is higher than base for about half the time.
+- **The ramp slider also limits the feel.** The slew limit per update is 2.5 % of the base speed divided by the ramp time in seconds: 6 % at 0.4 s, 1.25 % at 2 s. A typical slow-wander slope at 100 % is about 1.7 % per update, so with long ramps the wander is visibly flattened. Long ramps with fast speeds also leave less of a sweep for the shake (the fades use the ramp distance, base x ramp time / 2); at 2 s and 12189 Hz a full sweep is only just long enough to be shaken.
+- **Mid-move slider changes can still overshoot** (see the finding above): a sketch 10 behaviour that shake does not make better or worse.
+- **Pipeline lag and rounding are not modelled.** The ceiling is evaluated from the ramp generator's position, but a speed command reaches the pins after the queued commands. If the real stepper behaves differently near the end of a move, watch the end positions and the sensors first.
+- **Web STOP still needs WiFi** (not an e-stop), as in sketch 10.
+
 ## How to change them
 
 - **Slower or faster runs:** change `SWEEP_TIME_SLOWEST_S` / `SWEEP_TIME_FASTEST_S` (both must be longer than `RAMP_TIME_S`). A longer slowest time lowers the slider minimum, for example 30 s gives about 865 Hz.

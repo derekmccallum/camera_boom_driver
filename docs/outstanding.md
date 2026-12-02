@@ -1,9 +1,13 @@
 # Outstanding work
 
-Status as of 2026-11-20. Nothing here is verified on hardware unless it says so. Items are grouped by kind; the order inside a group is roughly the order to do them.
+Status as of 2026-12-02 (sketch 11 items added; the rest was last reviewed 2026-11-20). Nothing here is verified on hardware unless it says so. Items are grouped by kind; the order inside a group is roughly the order to do them.
 
 ## Firmware and testing
 
+- [ ] **Bench-test sketch 11 on the boom.** It compiles for the ESP32 (core 3.3.12, checked 2026-12-02) and `shake.h` is host-tested (`tools/shake_sim`), but nothing has run on hardware. Check: the Handheld feel slider and `/shake`, the `SHAKE:` seed line at each RUN start, 0 % identical to sketch 10, STOP / STOP & DISABLE / HOME during a shaken move, the page's `+/- N %` label.
+- [ ] **Tune the handheld feel on camera footage.** `SHAKE_DEPTH_MAX` (0.35; the simulation gives an SD of only about 11 % of the base at 100 %, so 0.45 is closer to a typical +/-15 %), the slow and fast time constants and weights, the fast part's sd (0.5, my choice), the end fade (1.3 to 3.0 ramp distances) and `SHAKE_UPDATE_MS`. Look at whether the end of a shaken move (the braking ceiling reshapes the last 1.2 ramp distances) looks the same as a plain move.
+- [ ] **Loaded test of the handheld feel at high depth and fast speed.** Excursions of +35 % are clamped at 12189 Hz, which has not been run loaded on 12 V; watch for lost steps, and check that a real FastAccelStepper move ends on the exact target with the speed commands arriving every 50 ms (the simulation has no command pipeline or library rounding).
+- [ ] **Mid-move speed or ramp slider changes can overshoot the target** (FastAccelStepper recomputes its braking steps from the new acceleration; found while reading its source for sketch 11, applies to sketch 10 too). Consider ignoring or deferring slider changes within the last two ramp distances of a move. Not done.
 - [ ] **Compile sketch 09.** It has only been syntax-checked against stub headers (no Arduino toolchain on the dev machine).
 - [ ] **Bench-test sketch 09:** the 800 mA current, the 2000 Hz boundary seek, the eased run speeds, and STOP & DISABLE MOTOR (deceleration, then only RESET accepted).
 - [ ] **Sketches 05 to 07 at 740 mA:** they passed on the old TMC2208 at about 400 mA. Only sketch 08 has passed at the current they now use on the Adafruit board.
@@ -18,7 +22,7 @@ Status as of 2026-11-20. Nothing here is verified on hardware unless it says so.
 - [ ] **Fuse and normally-closed e-stop on the motor supply.** Not wired yet. The ESP32 will be on its own adapter supply, so the e-stop leaves it running; the supplies need a common ground.
 - [ ] **Firmware e-stop sensing** (so the firmware knows power was cut) and a re-home afterwards.
 - [ ] **Connection-loss watchdog:** a jog or move must stop if the client disappears. A web STOP is not an e-stop.
-- [ ] **Web access control** (a PIN or POST-only commands). The endpoints (`/start`, `/stop`, `/home`, `/reset`, `/disable`, `/speed`) are unauthenticated GETs.
+- [ ] **Web access control** (a PIN or POST-only commands). The endpoints (`/start`, `/stop`, `/home`, `/reset`, `/disable`, `/speed`, `/ramp`, `/shake`) are unauthenticated GETs.
 - [ ] **Sensor fail-safe.** Both sensors are active-HIGH and fail clear: a lost sensor supply or a fallen-off wire reads "clear".
 - [ ] **Chrome on Android shows ERR_TOO_MANY_RETRIES** while Samsung Internet and the desktop work. Unresolved; my unconfirmed guess is the single-connection web server meeting Chrome's speculative connections.
 

@@ -1,3 +1,4 @@
 secrets.h
 .DS_Store
 build/
+tools/shake_sim/shake_sim
