@@ -83,19 +83,22 @@ Built up in small steps, so each hardware or software unknown is proven on its o
 | `09_boom_v1` | First production version, built from sketch 08. Seek speed 2000 Hz. Run speed range set as the time for a 180 degree move (fastest 2.5 s, slowest 6 s, default slowest), acceleration proportional to speed (`RAMP_TIME_S`). START sends the boom one leg in the current direction to the far boundary and stops there with the motor holding, then flips the direction flag; the next START goes back. STOP decelerates and holds, and START then resumes to the same end. HOME and RESET as in 08. STOP & DISABLE MOTOR button: decelerates on the ramp, then switches the driver off so the boom can be moved by hand; afterwards the page accepts only RESET (it forgets the boundaries and seeks both sensors again) | UNTESTED on hardware, only syntax-checked. The speeds are far above anything tested before; the current is set to 800 mA for the unloaded boom (untested). Needs its own `secrets.h` |
 | `10_boom_ramp` | Built from sketch 09 with a live ramp up/down timespan slider directly below the speed slider (`RAMP_TIME_MIN_S` = 0.4 s up to `RAMP_TIME_MAX_S` = 2.0 s, applied live via `/ramp?ms=...` and reflected in the estimated move time). Calibration stays at the minimum 0.4 s ramp, and STOP halt timeout scales with the active ramp. Adds over-the-air firmware updates with ElegantOTA at `/update` (HTTP Basic Auth with `OTA_USER` / `OTA_PASSWORD`, refused unless the motor is stopped and disabled; see [Firmware updates (OTA) and recovery](#firmware-updates-ota-and-recovery)), and a footer on the page listing the build date and library versions | Compiles with the Arduino toolchain (esp32 core 3.3.12). OTA enabled on the board with real credentials (user-confirmed 2026-11-30); a full upload is not yet recorded as tested. The ramp slider works well (user-confirmed 2026-12-02; the rest of the motion code is otherwise untested). Needs its own `secrets.h` (now including `OTA_USER` and `OTA_PASSWORD`) |
 | `11_boom_shake` | Built from sketch 10 with a **Handheld feel** slider directly below the ramp slider: random, human-like variation of the cruise speed during RUN moves, like someone panning a phone by hand over the same subject take after take (0 to 100 %, step 5, default 0 = off = identical to sketch 10; live via `/shake?pct=...`). A slow wander (new random target every 0.8 to 2 s, low-passed at 0.5 s) plus a small quicker unsteadiness, never stops or reverses, same target and roughly the same move time. Peak variation is `SHAKE_DEPTH_MAX` (0.35) times the slider. Only the speed command changes, every 50 ms: the acceleration setting is not touched, the command is slew-limited to half of it, kept below the speed that can still be braked in the remaining distance, faded in over the start ramp and out before the end ramp, and not applied to HOME, calibration, back-off or moves too short for a full trapezoid. The generator is in `shake.h` (pure C++, all constants in `config.h`); the random seed is printed at each RUN start | Tested on the boom: passed (user-confirmed 2026-12-02; which checks were run and the observed behaviour are not recorded). Compiles for the ESP32 (esp32 core 3.3.12, arduino-cli from the Arduino IDE app). `shake.h` is also checked on the host by `tools/shake_sim` (see below). The depth, timing constants and the feel itself are still first guesses, not tuned on camera footage. Needs its own `secrets.h` |
+| `12_boom_presets` | Built from sketch 11 with the **Handheld feel** slider replaced by four preset buttons directly below the ramp slider: **Off / Subtle 35 % / Natural 50 % / Shaky 60 %** (default Off = identical to sketch 10; live via `/shake?level=N`, N = 0 to 3). The percentage is the **peak speed variation** (+/- N % of the speed slider's value), used directly as the depth; Subtle equals sketch 11's slider at 100 %. The preset names and depths live only in the table in `config.h` (`SHAKE_PRESET_NAMES`, `SHAKE_PRESET_DEPTH`): the page builds its buttons from `/status`, so changing a name or a depth there changes nothing else. Choosing another preset mid-move eases the depth at 0.35 per second (`SHAKE_DEPTH_RATE_PER_S`: about 1 s for Subtle, 1.7 s for Shaky). The shake algorithm and all its invariants are exactly sketch 11's (`shake.h` now takes the depth directly). Everything else (calibration, STOP, STOP & DISABLE, HOME, OTA, speed and ramp sliders) is sketch 11's | UNTESTED on hardware. Compiles for the ESP32 (esp32 core 3.3.12, arduino-cli from the Arduino IDE app, 81 % of flash). `shake.h` is host-tested by `tools/shake_sim` (every invariant at every preset, live preset switching) and the page script passes `node --check` and a stubbed-DOM test of the button highlight. The preset values and the feel itself are first guesses, not tuned on camera footage. Needs its own `secrets.h` |
 
-The driver was switched to the Adafruit TMC2209 on 2026-11-19 and the motor runs. Sketches 04 to 11 still use the `TMC2208Stepper` class. All of them use 0.05 ohm, the real sense resistor value of the new board (04 to 08 changed from 0.11 on 2026-11-20). Sketches 01 to 08 and 11 have passed on hardware (08 and 11 on the Adafruit TMC2209); 10's ramp slider works (user-confirmed), 09 is untested. Only the access point fallback path in 03, 07 and 08 (used when the home network cannot be joined) is not confirmed.
+The driver was switched to the Adafruit TMC2209 on 2026-11-19 and the motor runs. Sketches 04 to 12 still use the `TMC2208Stepper` class. All of them use 0.05 ohm, the real sense resistor value of the new board (04 to 08 changed from 0.11 on 2026-11-20). Sketches 01 to 08 and 11 have passed on hardware (08 and 11 on the Adafruit TMC2209); 10's ramp slider works (user-confirmed), 09 and 12 are untested. Only the access point fallback path in 03, 07 and 08 (used when the home network cannot be joined) is not confirmed.
 
 Not yet written: absolute moves in degrees (go to angle, eased sweep over a set duration), the two physical buttons, the rest of the web UI (go to angle, presets, jog) and a hardware e-stop with firmware support. Sketches 06 and 07 already home to the CW limit and shuttle between the sensors.
 
 ### Host test for the handheld feel
 
-`tools/shake_sim/shake_sim.cpp` compiles `sketches/11_boom_shake/shake.h` and `config.h` on the computer (no Arduino toolchain needed) and simulates tens of thousands of RUN moves on a simple trapezoid-with-braking model of the stepper. It asserts the invariants (acceleration untouched, slew limit, braking ceiling, fade-in, same target with no overshoot, pct 0 sends nothing, short moves not shaken) and prints speed and move-time statistics. Run from the repository root (about 10 s):
+`tools/shake_sim/shake_sim.cpp` compiles `sketches/12_boom_presets/shake.h` and `config.h` on the computer (no Arduino toolchain needed) and simulates tens of thousands of RUN moves on a simple trapezoid-with-braking model of the stepper, at every preset in the `config.h` table. It asserts the invariants (acceleration untouched, slew limit, braking ceiling, fade-in, same target with no overshoot, Off sends nothing and matches the plain move, short moves not shaken), checks live preset switching mid-move (Off to Shaky, Shaky to Off, Shaky to Subtle, Natural to Subtle: the depth eases at `SHAKE_DEPTH_RATE_PER_S`), and prints speed and move-time statistics per preset. Run from the repository root (about 10 s):
 
 ```
-g++ -std=c++17 -O2 -Wall -Wextra -Isketches/11_boom_shake \
+g++ -std=c++17 -O2 -Wall -Wextra -Isketches/12_boom_presets \
     tools/shake_sim/shake_sim.cpp -o tools/shake_sim/shake_sim && tools/shake_sim/shake_sim
 ```
+
+From sketch 12 the simulation tests sketch 12's `shake.h` (it takes a depth, not a percentage), so it no longer builds against sketch 11's.
 
 Exit status 0 and `ALL CHECKS PASSED` mean every assertion held. The model has no command pipeline and no library rounding, so it does not replace a test on the boom.
 
@@ -104,6 +107,7 @@ Exit status 0 and `ALL CHECKS PASSED` mean every assertion held. The model has n
 - **Sketches 01 to 09:** OpenCode with Claude-Sonnet5.5
 - **Sketch 10:** Google Antigravity with Gemini 4 (High)
 - **Sketch 11:** OpenCode with Claude-Sonnet5.5
+- **Sketch 12:** OpenCode with Claude-Sonnet5.5
 
 ## Setup
 
@@ -115,7 +119,7 @@ Exit status 0 and `ALL CHECKS PASSED` mean every assertion held. The model has n
 
 ## WiFi credentials
 
-Your network name and passwords are not committed. Before building sketch 03 (and likewise 07, 08, 09, 10 and 11):
+Your network name and passwords are not committed. Before building sketch 03 (and likewise 07, 08, 09, 10, 11 and 12):
 
 ```
 cd sketches/03_wifi_ap_test
@@ -126,7 +130,7 @@ cp secrets.example.h secrets.h     # then edit secrets.h
 
 ## Firmware updates (OTA) and recovery
 
-Sketches `10_boom_ramp` and `11_boom_shake` (the OTA code is identical; the file names in this section are sketch 10's) can take new firmware over WiFi from a browser, using ElegantOTA on the same web server as the control page (port 80). Sketches 01 to 09 have no OTA. Status (sketch 10; sketch 11 carries the same code, untested): OTA was enabled on the board with real credentials (user-confirmed 2026-11-30). A complete firmware upload, the 401 for a wrong password and the 409 refusal below are not yet recorded as tested on hardware.
+Sketches `10_boom_ramp`, `11_boom_shake` and `12_boom_presets` (the OTA code is identical; the file names in this section are sketch 10's) can take new firmware over WiFi from a browser, using ElegantOTA on the same web server as the control page (port 80). Sketches 01 to 09 have no OTA. Status (sketch 10; sketches 11 and 12 carry the same code; 12 is untested): OTA was enabled on the board with real credentials (user-confirmed 2026-11-30). A complete firmware upload, the 401 for a wrong password and the 409 refusal below are not yet recorded as tested on hardware.
 
 **Safety first.** Read [Reboot and auto-calibration](#reboot-and-auto-calibration) before the first update: with the default `AUTO_CALIBRATE_ON_BOOT = true` the boom starts moving by itself shortly after the board reboots.
 

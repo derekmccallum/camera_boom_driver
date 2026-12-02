@@ -123,12 +123,62 @@ Sketch 11 is sketch 10 plus a web slider, **Handheld feel**, 0 to 100 % in steps
 - **Pipeline lag and rounding are not modelled.** The ceiling is evaluated from the ramp generator's position, but a speed command reaches the pins after the queued commands. If the real stepper behaves differently near the end of a move, watch the end positions and the sensors first.
 - **Web STOP still needs WiFi** (not an e-stop), as in sketch 10.
 
+## Sketch 12: handheld feel presets (UNTESTED on hardware; compiles)
+
+Sketch 12 is sketch 11 with the Handheld feel slider replaced by four buttons. Nothing else changed: the shake algorithm, the invariants listed above (acceleration never touched, slew limit, braking ceiling, fade-in, STOP and sensor trips switch it off, short moves not shaken, Off identical to sketch 10), calibration, STOP, STOP & DISABLE, HOME, OTA and the speed and ramp sliders all behave as in sketch 11. The one change in `shake.h` is that the generator takes the **depth directly** (a fraction of the base speed) instead of a percentage of a maximum; it clamps whatever it is given to 0 to `SHAKE_DEPTH_LIMIT`.
+
+### The presets
+
+The percentage on a button is the **peak speed variation**: the speed command is at most `base x (1 + depth)` and at least `base x (1 - depth)` (before the clamps at `LEG_SPEED_MAX_HZ` and the floor). It is no longer a percentage of a maximum. Subtle (0.35) equals sketch 11's slider at 100 %.
+
+| Preset | Index (`/shake?level=N`) | Depth (peak) | SD of speed / base, mid-move (simulation) | Extremes seen in 3000 sweeps, speed / base | Mean move time vs no shake | 95th percentile | Slowest / fastest move |
+|---|---|---|---|---|---|---|---|
+| Off | 0 | 0 | none: nothing is sent to the stepper | 1.00 | 0 | 0 | 0 / 0 |
+| Subtle | 1 | 0.35 | 11.1 % | 0.66 to 1.33 | +1.3 % | +7.4 % | +18.1 % / -13.3 % |
+| Natural | 2 | 0.50 | 15.5 % | 0.51 to 1.48 | +1.7 % | +10.8 % | +27.6 % / -18.4 % |
+| Shaky | 3 | 0.60 | 18.3 % | 0.42 to 1.57 | +1.9 % | +13.3 % | +34.7 % / -21.7 % |
+
+(`tools/shake_sim`, 3000 full 180 degree sweeps per preset, base speed 4571 to 12189 Hz, ramp 0.4 to 2.0 s, estimated 142.2 steps/degree.) The **typical swing** (one standard deviation of the speed over the middle of a move) is about a third of the peak at every preset, so Natural wanders by about +/-16 % most of the time and touches +/-50 % rarely. The model is a trapezoid with braking, not the real stepper. All presets slow a move on average by 1 to 2 %; individual takes differ much more (a Shaky take can be a third slower or a fifth faster than a plain one), which is the intended take-to-take variation but is a lot at Shaky.
+
+### Where to change them
+
+`config.h`, block "Handheld feel": the two arrays `SHAKE_PRESET_DEPTH` and `SHAKE_PRESET_NAMES`. They are the only place the names and numbers exist: the page builds its buttons from the status JSON (`shake`, `shakeNames`, `shakePct`), and the serial output reads the same table. Change a depth or a name and nothing else. Adding or removing a line in **both** arrays changes the number of buttons (`SHAKE_PRESET_COUNT` follows by itself; 1 to 8 presets). `SHAKE_PRESET_DEFAULT` (0 = Off) is the preset after boot; the choice is not saved.
+
+Compile-time checks (`shake.h`; I tried bad tables on the host and each is rejected): the first depth is 0, the depths never decrease, none is above 0.6, the two arrays have the same length, names are 1 to 16 printable ASCII characters without a quote or backslash (they go into JSON), the default is a valid index, and `SHAKE_FLOOR_FRACTION` stays below `1 - SHAKE_DEPTH_LIMIT` (the largest depth, computed). With the present table the lowest modulated speed is 0.4 x base against the 0.3 floor.
+
+| Parameter (`config.h`) | Value | Meaning |
+|---|---|---|
+| `SHAKE_PRESET_DEPTH` | 0, 0.35, 0.50, 0.60 | Peak variation of each preset |
+| `SHAKE_PRESET_NAMES` | Off, Subtle, Natural, Shaky | Button names (the page adds the peak percentage) |
+| `SHAKE_PRESET_DEFAULT` | 0 | Preset after boot |
+| `SHAKE_DEPTH_LIMIT` | 0.60 (computed) | Largest preset depth, used by the asserts and as a clamp in the generator |
+| `SHAKE_DEPTH_RATE_PER_S` | 0.35 | The depth follows the chosen preset no faster than this: sketch 11's 0.35 per second in absolute terms |
+
+### Switching preset mid-move
+
+The depth eases at 0.35 per second, so the change takes |new - old| / 0.35 s: Off to Subtle 1.0 s, Off to Natural 1.4 s, Off to Shaky 1.7 s, Shaky to Subtle 0.7 s, Natural to Subtle 0.4 s. The simulation checks this (Off to Shaky, Shaky to Off, Shaky to Subtle, Natural to Subtle at 2 s into a full sweep): the depth moves by at most 0.0175 per 50 ms update, the slew limit and the braking ceiling hold throughout, there is no overshoot, and after Shaky to Off the shake switches itself off before the end of a slow sweep (when the move is short, the depth may still be easing when the move ends; the shake then ends with the move). Choosing Off on a move that was never shaken sends nothing.
+
+### Web page
+
+A row of buttons at least 48 px high, labelled from the board ("Off", "Subtle 35 %", "Natural 50 %", "Shaky 60 %"), the active one highlighted and the row disabled while the state is DISABLED. A press highlights the button at once. The highlight stays on the pressed preset until a status poll shows the board has it (or 3 s have passed), so a poll that was already in flight cannot flip it back; only the reply to the latest press counts, and a reply showing another preset means the board refused the press. `/shake?level=N` clamps N to 0 to `SHAKE_PRESET_COUNT - 1` and is ignored while DISABLED, like `/speed` and `/ramp`; a missing `level` gives 400 and a value that is not a number counts as 0 (Off). `/shake?pct=...` no longer exists.
+
+### Risks (sketch 12)
+
+- **Not run on hardware.** It compiles (esp32 core 3.3.12, 2026-12-02), the simulation passes and the page logic was tested against a stubbed DOM, but nothing has run on the stepper or in a real browser or tablet.
+- **The preset values are guesses**, chosen by you from sketch 11's slider, not tuned on footage.
+- **The upper excursions are clamped at the fast end of the speed slider.** The command never exceeds `LEG_SPEED_MAX_HZ` (12189 Hz), so the variation is one-sided when the base speed is above `LEG_SPEED_MAX_HZ / (1 + depth)`: above about 9029 Hz for Subtle, 8126 Hz for Natural and 7618 Hz for Shaky. That is the upper 41 %, 53 % and 60 % of the speed slider's range (a 180 degree sweep faster than about 3.2 s, 3.5 s and 3.7 s). The peak speed the motor sees is up to 1.57 x the slider at Shaky, up to the same untested-loaded 12189 Hz as before.
+- **Take-to-take timing varies a lot at Shaky:** in the simulation a Shaky sweep was up to 35 % slower and 22 % faster than the plain move (the 95th percentile is +13 %). A shot that has to land on a mark at a given time will not do so at Natural or Shaky.
+- **A deep dip is slow:** the speed can fall to 0.4 x base (the floor is 0.3 x base), which is under 2000 Hz at the slowest speed setting, and the slew limit and the braking ceiling still apply unchanged. All the sketch 11 risks (slider overshoot, the ramp slider flattening the wander, no pipeline model, web STOP is not an e-stop) apply unchanged.
+- **Presets are not saved.** After a reboot the preset is Off.
+- **Sketch 11's `/shake?pct=N` is gone.** A tablet showing a cached sketch 11 page would get a 400 from the new firmware until it reloads.
+
 ## How to change them
 
 - **Slower or faster runs:** change `SWEEP_TIME_SLOWEST_S` / `SWEEP_TIME_FASTEST_S` (both must be longer than `RAMP_TIME_S`). A longer slowest time lowers the slider minimum, for example 30 s gives about 865 Hz.
 - **Gentler or sharper ramps:** change `RAMP_TIME_S`. It applies to every move, including STOP and STOP & DISABLE. A longer ramp is gentler but needs a higher cruise speed for the same move time.
 - **Seek speed:** `SEEK_SPEED_HZ`. Each sensor stop is abrupt, so overshoot past the sensor grows with it.
 - **Current:** `MOTOR_RMS_CURRENT_MA`. The driver reads it back at boot (look for "Configured: ... OK").
+- **Handheld feel presets (sketch 12):** the `SHAKE_PRESET_DEPTH` and `SHAKE_PRESET_NAMES` tables in `config.h` (see above).
 
 ## Risks and open questions
 
