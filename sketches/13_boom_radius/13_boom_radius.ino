@@ -7,9 +7,11 @@
 //
 // TOP RULE: with the carriage idle, disabled or switched off, the arc axis behaves exactly as in
 // sketch 12. The carriage has its own driver, stepper, sensors and state machine (the section
-// "Carriage axis" below); the arc state machine is untouched except for the hooks listed in the
-// final report of this change (refusing START/HOME/RESET while the carriage is moving, the loop()
-// split, and global STOP / STOP & DISABLE / fault handling).
+// "Carriage axis" below). The arc code differs from sketch 12 only in: START / HOME refused while
+// the carriage moves or counts down to its calibration, RESET refused while the carriage moves,
+// STOP / STOP & DISABLE / RESET / serial 'd' also sent to the carriage, the loop() split into
+// arcLoop() + carriageLoop(), OTA also requiring the carriage to be stopped and disabled, the status
+// JSON and '?' output extended, and setup() guarded by ENABLE_ARC_AXIS.
 //
 //   - Compile-time switches in config.h: ENABLE_ARC_AXIS and ENABLE_CARRIAGE_AXIS (both true) let you
 //     bench-test one axis alone. With the arc off, GPIO 27 (arc EN) is driven HIGH first thing.
@@ -261,9 +263,14 @@ unsigned long moveStartMs = 0;
 unsigned long stopStartMs = 0;
 unsigned long haltStartMs = 0;
 
+// Arc notices set when the carriage blocks a command (cleared by the carriage code once it no longer blocks).
+static const char ARC_NOTICE_RESET_REFUSED[] = "RESET refused: the carriage is moving. Press STOP first.";
+static const char ARC_NOTICE_HOME_REFUSED[]  = "HOME refused: the carriage is moving or about to calibrate. Press STOP or wait.";
+static const char ARC_NOTICE_START_REFUSED[] = "START refused: the carriage is moving or about to calibrate. Press STOP or wait.";
+
 // Carriage hooks used by the arc code below (defined in the carriage section).
 static bool carriageMoving();       // the carriage is calibrating, moving, stopping or decelerating
-static bool carriageBlocksArc();    // ... and the arc must not start a move or a calibration now
+static bool carriageBlocksArc();    // the arc must not start a RUN or HOME move now
 
 static Dir opposite(Dir d) { return d == TOWARD_HOME ? AWAY_FROM_HOME : TOWARD_HOME; }
 static Limit &limitFor(Dir d) { return d == TOWARD_HOME ? homeLimit : farLimit; }
@@ -834,7 +841,7 @@ static void doStop() {
 
 static void doReset() {
   if (carriageMoving()) {   // sequential calibration: never while the carriage moves
-    notice = "RESET refused: the carriage is moving. Press STOP first.";
+    notice = ARC_NOTICE_RESET_REFUSED;
     Serial.println("RESET refused: the carriage is moving. Press STOP first.");
     return;
   }
@@ -854,7 +861,7 @@ static void doHome() {
     return;
   }
   if (carriageBlocksArc()) {
-    notice = "HOME refused: the carriage is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.";
+    notice = ARC_NOTICE_HOME_REFUSED;
     Serial.println("HOME refused: the carriage is moving.");
     return;
   }
@@ -875,7 +882,7 @@ static void doStart() {
     return;
   }
   if (carriageBlocksArc()) {
-    notice = "START refused: the carriage is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.";
+    notice = ARC_NOTICE_START_REFUSED;
     Serial.println("START refused: the carriage is moving.");
     return;
   }
@@ -982,7 +989,8 @@ static bool carriageMoving() { return ENABLE_CARRIAGE_AXIS && cMovingState(); }
 static bool carriageBlocksArc() {
   if (!ENABLE_CARRIAGE_AXIS) return false;
   CState s = cState;
-  if (s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_STOPPING || s == C_HALTING) return true;
+  // Also during the carriage's boot countdown: the carriage is about to calibrate (STOP cancels it).
+  if (s == C_BOOT_WAIT || s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_STOPPING || s == C_HALTING) return true;
   return !CONCURRENT_AXES_ALLOWED && s == C_MOVING;
 }
 static bool arcMoving() {
@@ -1322,6 +1330,29 @@ static void cCheckHalting() {
   }
 }
 
+// Back to IDLE (not calibrated): IDLE always means the carriage motor is disabled, as on the arc.
+static void cGoIdle(const char *why) {
+  cHaltAndDisable();
+  cBootCountdown = false;
+  cCalibrated = false;
+  cPurpose = CP_NONE;
+  cState = C_IDLE;
+  cNotice = why;
+  Serial.printf("Carriage: %s\n", why);
+}
+
+static const char C_NOTICE_ARC_MOVING[] = "Refused: the arc axis is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.";
+
+// Clear the "refused because the other axis is busy" notices once that is no longer true.
+static void clearStaleRefusals() {
+  const char *n = notice;
+  if ((n == ARC_NOTICE_RESET_REFUSED && !carriageMoving()) ||
+      ((n == ARC_NOTICE_HOME_REFUSED || n == ARC_NOTICE_START_REFUSED) && !carriageBlocksArc())) {
+    notice = "";
+  }
+  if ((const char *)cNotice == C_NOTICE_ARC_MOVING && !arcMoving()) cNotice = "";
+}
+
 static void cRefuse(const char *why) {
   cNotice = why;
   Serial.printf("Carriage command refused: %s\n", why);
@@ -1330,10 +1361,7 @@ static void cRefuse(const char *why) {
 static void cDoStop() {
   CState s = cState;
   if (s == C_WAIT_ARC || s == C_BOOT_WAIT) {
-    cBootCountdown = false;
-    cState = C_IDLE;
-    cNotice = "Carriage calibration cancelled. Press RESET to calibrate.";
-    Serial.println("STOP: carriage calibration cancelled. Press RESET to calibrate.");
+    cGoIdle("Carriage calibration cancelled (motor disabled). Press RESET to calibrate.");
   } else if (s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING) {
     cAfterHaltDisable = false;
     cBeginHalt();
@@ -1380,7 +1408,7 @@ static void cDoMove(int32_t req) {
     return;
   }
   if (!CONCURRENT_AXES_ALLOWED && arcMoving()) {
-    cRefuse("Refused: the arc axis is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.");
+    cRefuse(C_NOTICE_ARC_MOVING);
     return;
   }
   int32_t travel = cTravelSteps;
@@ -1430,11 +1458,13 @@ static void cWaitForArc() {
       bool arcWorking = resetPending || s == S_BOOT_WAIT || s == S_CAL_FAR || s == S_CAL_MEASURE ||
                         s == S_MOVING || s == S_STOPPING || s == S_HALTING;
       if (!arcWorking) {
-        cBootCountdown = false;
-        cState = C_IDLE;
-        cNotice = "The arc axis is not calibrated (cancelled or stopped), so the carriage did not start. Press RESET.";
-        Serial.println("Carriage: the arc axis is not calibrated and at rest, so the carriage will not start. Press RESET.");
+        cGoIdle("The arc axis calibration was cancelled or failed, so the carriage did not start (motor disabled). Press RESET.");
       }
+      return;
+    }
+    // Calibrated and at rest: the carriage starts only with the arc at home (where its calibration ends).
+    if (stepper->getCurrentPosition() != homePos()) {
+      cGoIdle("The arc axis is not at home, so the carriage did not start (motor disabled). Press RESET.");
       return;
     }
   }
@@ -1464,6 +1494,7 @@ static void carriageLoop() {
   }
 
   cProcessRequests();
+  clearStaleRefusals();
 
   switch (cState) {
     case C_WAIT_ARC:
@@ -1609,19 +1640,27 @@ static void carriageSetup() {
     }
     return;
   }
-  if (AUTO_CALIBRATE_ON_BOOT) {
+  cState = C_IDLE;   // the boot calibration is armed by carriageStartAfterWifi(), at the end of setup()
+}
+
+// End of setup(), after WiFi and the web server are up (like the arc's countdown), so the page can
+// cancel the countdown before anything moves.
+static void carriageStartAfterWifi() {
+  if (cState == C_DRIVER_FAIL) return;
+  Serial.println();
+  if (!AUTO_CALIBRATE_ON_BOOT) {
+    Serial.println("Carriage ready. Motor disabled. Press RESET on the web page (or send 'r') to calibrate (the arc first).");
+    return;
+  }
+  if (ENABLE_ARC_AXIS) {
     cBootCountdown = true;
     cState = C_WAIT_ARC;   // the arc calibrates first; then the carriage counts down and starts
-    if (!ENABLE_ARC_AXIS) {   // nothing to wait for: count down from now
-      cBootCountdown = false;
-      cBootWaitStartMs = millis();
-      cState = C_BOOT_WAIT;
-      Serial.printf("The CARRIAGE will START MOVING BY ITSELF in %lu s to seek both its sensors. "
-                    "Press STOP on the page (or send 's') to cancel.\n", BOOT_CALIBRATE_DELAY_MS / 1000);
-    }
-  } else {
-    cState = C_IDLE;
-    Serial.println("Carriage ready. Motor disabled. Press RESET on the web page (or send 'r') to calibrate (the arc first).");
+    Serial.println("The CARRIAGE calibrates after the arc axis: once the arc is at home it counts down and then MOVES BY ITSELF.");
+  } else {   // nothing to wait for: count down from now
+    cBootWaitStartMs = millis();
+    cState = C_BOOT_WAIT;
+    Serial.printf("The CARRIAGE will START MOVING BY ITSELF in %lu s to seek both its sensors. "
+                  "Press STOP on the page (or send 's') to cancel.\n", BOOT_CALIBRATE_DELAY_MS / 1000);
   }
 }
 
@@ -1823,7 +1862,9 @@ function render(s, fromPoll) {
   else { go.textContent = s.state === 'HALTING' ? 'STOPPING...' : 'START'; go.disabled = true; }
   homeBtn.disabled = !(s.cal && CAN_HOME.indexOf(s.state) >= 0);
   resetBtn.disabled = dead;
-  disableBtn.disabled = dead || s.state === 'DISABLED' || s.state === 'IDLE';
+  // Also usable while the arc is DISABLED or IDLE if the carriage motor may still be enabled.
+  var carOn = s.car && ['IDLE', 'DISABLED', 'FAULT', 'STOPPED', 'DRIVER_FAIL'].indexOf(s.cstate) < 0;
+  disableBtn.disabled = dead || ((s.state === 'DISABLED' || s.state === 'IDLE') && !carOn);
   speed.disabled = s.state === 'DISABLED';
   ramp.disabled = s.state === 'DISABLED';
   msg.textContent = text(s);
@@ -1849,7 +1890,9 @@ function poll() {
   fetch('/status').then(function (r) { return r.json(); }).then(function (s) { render(s, true); })
     .catch(function () {
       msg.textContent = 'No connection to the boom...';
+      cmsg.textContent = 'No connection to the boom...';
       go.disabled = true; homeBtn.disabled = true; resetBtn.disabled = true; disableBtn.disabled = true;
+      cgo.disabled = cin.disabled = cmid.disabled = cout.disabled = cres.disabled = cdis.disabled = true;
     });
 }
 function cmd(url) {
@@ -1863,7 +1906,8 @@ go.onclick = function () {
 homeBtn.onclick = function () { cmd('/home'); };
 disableBtn.onclick = function () { cmd('/disable'); };
 resetBtn.onclick = function () {
-  if (confirm('RESET: the boom will move slowly to both ends to find its boundaries again. Continue?')) cmd('/reset');
+  var what = st && st.car ? 'the boom and then the carriage will move slowly to both ends' : 'the boom will move slowly to both ends';
+  if (confirm('RESET: ' + what + ' to find the boundaries again. Continue?')) cmd('/reset');
 };
 speed.addEventListener('pointerdown', function () { draggingSpeed = true; });
 speed.addEventListener('input', function () {
@@ -1942,7 +1986,7 @@ function renderCar(s) {
   t += '<br>radius = ' + s.cr0.toFixed(1) + ' mm + position' +
     (s.cr0 === 0 ? ' (the offset RADIUS_AT_IN_END_MM is not measured yet, so the radius shown is just the position)' : '');
   if (!s.cconc) t += '<br>While one axis moves, commands for the other are refused.';
-  t += '<br><small>Distances use a CALCULATED ' + s.cspm.toFixed(0) + ' steps/mm, not yet calibrated. Driver UART address ' + s.caddr + '.</small>';
+  t += '<br><small>Distances use a CALCULATED ' + s.cspm.toFixed(0) + ' steps/mm, not yet calibrated. Driver UART address ' + (s.caddr < 0 ? 'none' : s.caddr) + '.</small>';
   cinfo.innerHTML = t;
 }
 var cx = document.getElementById('cxtra');
@@ -2475,6 +2519,7 @@ void setup() {
       Serial.println("Ready. Motor disabled. Press RESET on the web page (or send 'r') to seek the sensors.");
     }
   }
+  if (ENABLE_CARRIAGE_AXIS) carriageStartAfterWifi();
 }
 
 // The arc axis' part of loop(): sketch 12's loop() body, unchanged.
