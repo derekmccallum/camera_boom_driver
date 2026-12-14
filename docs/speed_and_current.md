@@ -172,6 +172,21 @@ A row of buttons at least 48 px high, labelled from the board ("Off", "Subtle 35
 - **Presets are not saved.** After a reboot the preset is Off.
 - **Sketch 11's `/shake?pct=N` is gone.** A tablet showing a cached sketch 11 page would get a 400 from the new firmware until it reloads.
 
+## Sketch 13: combined current budget (UNTESTED)
+
+Sketch 13 adds the carriage axis. Both drivers are set from the sketch and run from the same 12 V supply, whose voltage, current rating and polarity are NOT confirmed (its label has not been read).
+
+| Axis | Setting | About this much real current (RMS) |
+|---|---|---|
+| Arc | `MOTOR_RMS_CURRENT_MA` = 800 | about 800 mA |
+| Carriage | `CARRIAGE_RMS_CURRENT_MA` = 500 | about 500 mA (assumes 0.05 ohm on the second board, not checked) |
+| Total | | about 1.3 A RMS, if both motors are enabled and holding |
+
+- This is motor RMS current, not supply current. At 12 V the supply draws less than the motor current while holding (a chopper driver converts voltage down), but the peak draw while both motors accelerate is higher and depends on speed. I have not measured it. Check the brick's label before running both axes hard, and keep the 3 A fuse plan in mind.
+- With `CONCURRENT_AXES_ALLOWED` false (the default) only one axis accelerates at a time, but both stay enabled and holding between moves, so the holding current of both is always there. `CONCURRENT_AXES_ALLOWED` true is untested: both move at once and the peaks add.
+- The carriage speeds (5 to 80 mm/s, default 30; 80 steps/mm gives 400 to 6400 steps/s) and the ramp (0.5 s) are first guesses. A pancake motor loses torque quickly with speed at 12 V: check `CARRIAGE_SPEED_MAX` loaded before relying on it.
+- Do not raise `CARRIAGE_RMS_CURRENT_MA` above 700 without checking the motor's label (the motor is assumed to be a 17HS4023-style pancake, about 0.7 to 1.0 A rated; the model is not verified).
+
 ## How to change them
 
 - **Slower or faster runs:** change `SWEEP_TIME_SLOWEST_S` / `SWEEP_TIME_FASTEST_S` (both must be longer than `RAMP_TIME_S`). A longer slowest time lowers the slider minimum, for example 30 s gives about 865 Hz.

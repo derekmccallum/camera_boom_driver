@@ -23,6 +23,13 @@ STEP, DIR, EN and the UART pins below were TESTED with sketches 04 and 05 on the
 | Limit sensor B | 35 | input-only, no internal pull-up |
 | Buttons | TBD | |
 | Onboard LED | 2 | strapping pin, LED only |
+| Carriage STEP2 | 18 | PLAN (sketch 13), nothing wired yet |
+| Carriage DIR2 | 19 | PLAN |
+| Carriage EN2 | 21 | PLAN, active LOW (HIGH disables) |
+| Carriage driver UART RX (Serial1) | 22 | PLAN, direct to the second driver's UART pin |
+| Carriage driver UART TX (Serial1) | 23 | PLAN, through 1k to the same UART pin |
+| Carriage IN-end sensor | 36 | PLAN, input-only, no internal pull-up |
+| Carriage OUT-end sensor | 39 | PLAN, input-only, no internal pull-up |
 
 Avoid GPIO 0, 2, 12, 15 (boot strapping) for motor signals, GPIO 6-11 (flash), and ADC2 pins while WiFi is on. GPIO 34-39 are input-only.
 
@@ -155,6 +162,45 @@ Wiring notes:
 - Tested: the direction is correct on the boom as built. Which DIR level turns the boom clockwise depends on how the motor is mounted: `CW_IS_DIR_HIGH` in the same file. If the motor is ever remounted or rewired and the boom goes the wrong way it reaches the other sensor first and the sketch stops with "wrong limit: check direction or sensor wiring"; flip the constant and reset.
 - The sketch auto-starts 5 s after boot (send `s` to abort). It is unloaded-motor only at 740 mA. Keep a hand on the e-stop and a physical stop in place: an optical sensor that loses power or a wire that falls off reads "clear".
 - Both sensors blocked at once, or either sensor on a cable fault that makes it read blocked, ends in a fault and a disabled motor.
+
+## Second axis: carriage (PLAN, nothing wired yet)
+
+Sketch 13 adds a carriage (gantry) that slides along the boom arm on a GT2 belt; the drop arm and camera hang from it, so moving it changes the camera's distance (radius) from the pole. Everything in this section is a PLAN: the pins were chosen from the free ones, no wire is connected, and the motor, driver and sensors are not verified.
+
+Mechanics (from the user, 2026-12-14): NEMA 17 pancake motor (assumed 17HS4023-style, about 0.7 to 1.0 A rated; the exact model and current are NOT verified) with a 20-tooth GT2 pulley. Both belt ends are fixed to the gantry; the belt runs along the boom around idlers at the far ends and the motor drives it from one end, so the gantry moves as far as the belt. 20 teeth x 2 mm = 40 mm per motor revolution, so 80 steps/mm at 16 microsteps (CALCULATED, to be calibrated). Travel is no more than 250 mm, set by two optical sensors. The load is light (a phone or DJI Pocket 3 on a drop arm, about 1 kg, a guess).
+
+| Signal | ESP32 GPIO | Connect to |
+|---|---|---|
+| STEP2 | 18 | second driver STEP |
+| DIR2 | 19 | second driver DIR |
+| EN2 | 21 | second driver EN (active LOW: HIGH disables) |
+| UART RX (Serial1) | 22 | second driver's single UART pin, direct |
+| UART TX (Serial1) | 23 | the same UART pin, through a 1k resistor |
+| IN-end sensor S | 36 | sensor nearest the pole (input-only, no internal pull-up) |
+| OUT-end sensor S | 39 | sensor farthest from the pole (input-only, no internal pull-up) |
+
+Pins already used by the arc axis and not available: 25, 26, 27, 16, 17, 34, 35 and the LED on 2.
+
+Second driver: another Adafruit TMC2209 breakout (ADA6121), ASSUMED to be the same board as the first. The sketch uses `CARRIAGE_R_SENSE` = 0.05 ohm; check the "50" marking on this board's sense resistors. Start at `CARRIAGE_RMS_CURRENT_MA` = 500 (a first guess for the light load); do not exceed 700 without checking the motor's label. Motor coil pairing as for the arc motor: both wires of one motor coil go to the same driver coil (1A/1B and 2A/2B); measure the coils to find the pairs.
+
+Sensors (same BIQU TCST2103 boards as the arc axis), wired by the PCB labels:
+
+| Sensor | V | G | S |
+|---|---|---|---|
+| IN end (nearest the pole) | 3V3 (not 5V) | GND | GPIO 36 |
+| OUT end (farthest) | 3V3 (not 5V) | GND | GPIO 39 |
+
+The arc sensors measured active-HIGH. The polarity of these two is NOT measured: check the raw levels with the `?` command (beam clear and blocked) and set `CARRIAGE_IN_BLOCKED_IS_HIGH` / `CARRIAGE_OUT_BLOCKED_IS_HIGH` in `config.h`. The DIR level that moves the carriage towards IN is also unknown until bench-tested (`CARRIAGE_IN_IS_DIR_HIGH`; a wrong value ends in a "wrong limit" fault with that hint).
+
+Notes:
+
+- **A separate 470 uF capacitor at the second driver's VM** (and GND), as for the first driver, close to the driver.
+- **The e-stop must cut BOTH drivers' motor supply** (the ESP32 supply stays separate and stays on).
+- **The 12 V brick's capacity for two drivers is unverified**: its label (voltage, current, polarity) is still unconfirmed. See the combined current budget in [speed_and_current.md](speed_and_current.md).
+- **Hard mechanical stops sit beyond the sensors** (user), and each sensor flag must be long enough to keep blocking the sensor while the carriage decelerates. The sensors are only a safety trip; the firmware stops with a forced stop when one trips. A sensor that loses power or a fallen-off wire reads "clear".
+- **Recommended hardware (not firmware): a 10k pull-up from EN2 (GPIO 21) to 3V3**, so the second driver stays disabled while the ESP32 boots and the pin floats. The Adafruit board's EN default is not verified.
+- **The second driver's UART address is unknown.** It is set by that board's MS1/MS2 pins, whose state is not recorded, so the firmware scans addresses 0 to 3 at boot, logs which one answered and requires chip version 0x21. The second driver is on its own UART (Serial1), so the arc driver's UART (GPIO 16/17) is untouched. If nothing answers: check the wiring, the 1k resistor, that VM (12 V) is present before the ESP32 boots (the driver does not answer without it), and MS1/MS2.
+- The carriage motor stays disabled until it is calibrated, and calibration runs only after the arc axis has calibrated and is at home.
 
 ## Bring-up order
 
