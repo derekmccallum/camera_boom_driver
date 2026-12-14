@@ -1,10 +1,27 @@
-// config.h - pins and tunables for sketch 12 (sketch 11 with the handheld feel as four preset
-// buttons instead of a slider).
-// UNTESTED on hardware. Built from sketch 11 (which was built from sketch 10). R_SENSE below is confirmed from
-// Adafruit's schematic, and the speed/ramp/shake settings below are NOT tested loaded.
-// Sensor polarity was measured on the bench: both active-HIGH (see below).
+// config.h - pins and tunables for sketch 13 (sketch 12 plus a second axis: a carriage that slides
+// along the boom arm and changes the camera's distance from the pole).
+// UNTESTED on hardware. The arc axis settings are sketch 12's, unchanged. Every CARRIAGE_ value is
+// marked calculated, assumed or measured: nothing for the carriage is measured yet.
 // Network name and passwords live in secrets.h (gitignored).
 #pragma once
+#include <stdint.h>
+
+// ---- Axis switches (for bench-testing one axis alone) ----
+// ENABLE_ARC_AXIS false: the arc axis is not configured, calibrated or shown on the page, and its
+// driver stays disabled (GPIO 27 = EN is driven HIGH at the very start of setup()).
+// ENABLE_CARRIAGE_AXIS false: no carriage pin is configured and the page hides the carriage
+// section; the sketch then behaves as sketch 12.
+// At least one must be true.
+#define ENABLE_ARC_AXIS      true
+#define ENABLE_CARRIAGE_AXIS true
+#if !(ENABLE_ARC_AXIS) && !(ENABLE_CARRIAGE_AXIS)
+#error "Set at least one of ENABLE_ARC_AXIS and ENABLE_CARRIAGE_AXIS to true in config.h"
+#endif
+
+// While one axis is moving, commands for the other axis are refused (with a message on the page).
+// true = both may move at once. UNTESTED: the combined current and the shared 12 V supply have
+// not been checked (see docs/speed_and_current.md).
+constexpr bool CONCURRENT_AXES_ALLOWED = false;
 
 // ---- Motor driver pins (same as sketches 04 to 09) ----
 constexpr int PIN_STEP = 25;
@@ -226,6 +243,83 @@ constexpr int32_t ERROR_REZERO_STEPS = 50;
 // or it is a fault. Scaling with the active ramp prevents false faults on slow ramps.
 constexpr unsigned long HALT_TIMEOUT_MS = 3000;
 constexpr unsigned long HALT_TIMEOUT_MARGIN_MS = 2500;
+
+// ================= Second axis: the carriage (gantry) on the boom arm =================
+// Everything below is for the carriage. Nothing is wired or measured yet: the pins are a PLAN
+// (docs/wiring.md) and every value is marked calculated, assumed or a first guess.
+
+// ---- Carriage pins (PLAN, chosen from the free pins) ----
+constexpr int PIN_STEP2 = 18;
+constexpr int PIN_DIR2  = 19;
+constexpr int PIN_EN2   = 21;   // active LOW (HIGH = driver off). Recommended: 10k pull-up to 3V3 on the board
+// Driver UART on its own port (Serial1): RX direct to the driver's single UART pin, TX through 1k to the same pin.
+constexpr int PIN_UART2_RX = 22;
+constexpr int PIN_UART2_TX = 23;
+// Optical sensors (BIQU TCST2103, 3.3 V). Input-only pins: no internal pull-up.
+constexpr int PIN_LIMIT_IN  = 36;   // the sensor nearest the pole (smaller radius)
+constexpr int PIN_LIMIT_OUT = 39;   // the sensor farthest from the pole
+
+// ---- Carriage driver: a second Adafruit TMC2209 (ADA6121), ASSUMED to be the same board as the first ----
+// ASSUMED 0.05 ohm. CHECK the "50" marking on this board's sense resistors.
+constexpr float CARRIAGE_R_SENSE = 0.05f;
+// First guess for a light load (about 1 kg, a guess). With 0.05 ohm the current steps are about 57 mA.
+// Do NOT raise this above 700 without checking the motor's label (assumed 17HS4023-style pancake,
+// 0.7 to 1.0 A rated: the model and its rating are NOT verified).
+constexpr uint16_t CARRIAGE_RMS_CURRENT_MA = 500;
+constexpr uint16_t CARRIAGE_MICROSTEPS = 16;
+constexpr uint16_t CARRIAGE_FULL_STEPS_REV = 200;    // 1.8 degree motor (assumed)
+// The driver's UART address is set by its MS1/MS2 pins, which are not recorded: the sketch scans
+// 0 to 3 at boot and uses the first that answers with this chip version.
+constexpr uint8_t CARRIAGE_UART_ADDR_MAX = 3;
+constexpr uint8_t CARRIAGE_CHIP_VERSION = 0x21;
+
+// ---- Carriage mechanics ----
+// CALCULATED: 20-tooth GT2 pulley, 2 mm pitch = 40 mm of belt per motor revolution; both belt ends
+// are fixed to the gantry, so the gantry moves as far as the belt. 3200 / 40 = 80 steps per mm.
+// Calibrate on the real carriage (move a measured distance, compare).
+constexpr int CARRIAGE_PULLEY_TEETH = 20;
+constexpr float CARRIAGE_BELT_PITCH_MM = 2.0f;
+constexpr float CARRIAGE_MM_PER_REV = CARRIAGE_PULLEY_TEETH * CARRIAGE_BELT_PITCH_MM;   // 40
+constexpr float CARRIAGE_STEPS_PER_MM =
+    (float)CARRIAGE_FULL_STEPS_REV * CARRIAGE_MICROSTEPS / CARRIAGE_MM_PER_REV;       // 80
+
+// Direction. IN end = the sensor nearest the pole; OUT end = the farthest. Position 0 = the IN
+// sensor, counting up towards OUT.
+// UNKNOWN until bench-tested: the DIR level that moves the carriage towards the IN end. If it is
+// wrong the carriage runs towards the IN sensor while seeking OUT and the sketch stops with
+// "wrong limit"; then flip this value.
+constexpr bool CARRIAGE_IN_IS_DIR_HIGH = true;
+
+// Sensor polarity, one constant per sensor. Active-HIGH is only what the ARC axis sensors measured
+// (pin HIGH when the beam is blocked). NOT measured for these two: confirm with the '?' command.
+constexpr bool CARRIAGE_IN_BLOCKED_IS_HIGH  = true;
+constexpr bool CARRIAGE_OUT_BLOCKED_IS_HIGH = true;
+
+// TBD, user to measure: the distance from the pole axis to the camera when the carriage is at its
+// IN sensor (position 0). The page shows radius = RADIUS_AT_IN_END_MM + position. Left at 0 on purpose.
+constexpr float RADIUS_AT_IN_END_MM = 0.0f;
+
+// ---- Carriage motion (mm/s). All FIRST GUESSES, untested ----
+constexpr float CARRIAGE_SEEK_SPEED_MMPS = 20.0f;   // calibration seek, and the first move off the IN sensor
+constexpr uint32_t CARRIAGE_SPEED_MIN     = 5;      // slider limits in mm/s
+constexpr uint32_t CARRIAGE_SPEED_MAX     = 80;
+constexpr uint32_t CARRIAGE_SPEED_DEFAULT = 30;
+// Acceleration = speed / ramp time. Speed and acceleration are set when a move starts and never
+// changed during it (changing the acceleration mid-move can overshoot in FastAccelStepper).
+constexpr float CARRIAGE_RAMP_TIME_S = 0.5f;
+
+// ---- Carriage working area and safety limits ----
+// The working range is the measured sensor-to-sensor travel minus this margin at EACH end, so
+// normal moves never touch a sensor (the sensors are only a safety trip). 5 mm = 400 steps.
+constexpr float CARRIAGE_END_MARGIN_MM = 5.0f;
+constexpr float CARRIAGE_MAX_SEEK_MM   = 300.0f;   // a seek longer than this is a fault
+constexpr float CARRIAGE_MIN_TRAVEL_MM = 20.0f;    // measured travel outside min..max is a fault
+constexpr float CARRIAGE_MAX_TRAVEL_MM = 270.0f;   // the mechanics allow no more than 250 mm (user)
+// ASSUMED: a sensor we are leaving must clear within this distance, or the direction is wrong.
+constexpr float CARRIAGE_LEAVE_MAX_MM = 10.0f;
+// At an unexpected sensor trip the position is re-zeroed to the sensor's known position if it
+// differs by more than this (smaller errors are only logged). About 50 steps, as on the arc.
+constexpr float CARRIAGE_ERROR_REZERO_MM = 0.6f;
 
 // ---- WiFi / web ----
 // Station mode: join the home network and take a DHCP address.
