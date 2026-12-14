@@ -200,7 +200,8 @@ Notes:
 - **Hard mechanical stops sit beyond the sensors** (user), and each sensor flag must be long enough to keep blocking the sensor while the carriage decelerates. The sensors are only a safety trip; the firmware stops with a forced stop when one trips. A sensor that loses power or a fallen-off wire reads "clear".
 - **Recommended hardware (not firmware): a 10k pull-up from EN2 (GPIO 21) to 3V3**, so the second driver stays disabled while the ESP32 boots and the pin floats. The Adafruit board's EN default is not verified.
 - **The second driver's UART address is unknown.** It is set by that board's MS1/MS2 pins, whose state is not recorded, so the firmware scans addresses 0 to 3 at boot, logs which one answered and requires chip version 0x21. The second driver is on its own UART (Serial1), so the arc driver's UART (GPIO 16/17) is untouched. If nothing answers: check the wiring, the 1k resistor, that VM (12 V) is present before the ESP32 boots (the driver does not answer without it), and MS1/MS2.
-- The carriage motor stays disabled until it is calibrated, and calibration runs only after the arc axis has calibrated and is at home.
+- The carriage motor stays disabled from boot until its calibration starts, and calibration runs only after the arc axis has calibrated and is at home. After a RESET from a calibrated state the carriage keeps holding (motor enabled) while it waits for the arc; if the arc calibration is cancelled or fails, the carriage motor is disabled.
+- **GPIO 36 and 39 have an ESP32 erratum** (ESP32 errata, item 3.11, from my memory of the document, not re-checked): when some RTC peripherals such as the SAR ADCs power up, these two inputs are pulled low for about 80 ns. With active-HIGH sensors a low glitch reads "clear" for an instant; the firmware's debounce (3 samples at least 1 ms apart) should reject it. Not tested. GPIO 34 and 35 (the arc sensors) are not affected.
 
 ## Bring-up order
 
