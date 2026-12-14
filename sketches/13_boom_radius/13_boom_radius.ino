@@ -1,13 +1,28 @@
-// 12_boom_presets
-// Built from sketch 11 (sketch 10 + handheld feel) with the "Handheld feel" slider
-// replaced by a row of preset buttons just below the ramp slider (Off / Subtle 35 % /
-// Natural 50 % / Shaky 60 %): random, human-like variation of the cruise speed
-// during RUN moves, like someone panning a phone by hand over the same subject
-// take after take. Off = identical to sketch 10. The percentage on a button is the
-// PEAK speed variation (+/- N % of the speed slider's value), taken directly as the
-// depth. The names and depths live only in config.h (SHAKE_PRESET_NAMES /
-// SHAKE_PRESET_DEPTH); the page builds its buttons from /status. Nothing else
-// differs from sketch 11. See shake.h and the "Handheld feel" block in config.h.
+// 13_boom_radius
+// Sketch 12 (arc axis: ramp slider, handheld feel presets, OTA, web UI) PLUS a second motor
+// axis: a CARRIAGE (gantry) that slides along the boom arm on a GT2 belt. The drop arm and
+// camera hang from the carriage, so moving it changes the camera's distance (radius) from
+// the pole. The page gets a "Radius (carriage)" section: state, position, radius, a radius
+// target slider with GO, IN / MID / OUT buttons and a carriage speed slider (mm/s).
+//
+// TOP RULE: with the carriage idle, disabled or switched off, the arc axis behaves exactly as in
+// sketch 12. The carriage has its own driver, stepper, sensors and state machine (the section
+// "Carriage axis" below); the arc state machine is untouched except for the hooks listed in the
+// final report of this change (refusing START/HOME/RESET while the carriage is moving, the loop()
+// split, and global STOP / STOP & DISABLE / fault handling).
+//
+//   - Compile-time switches in config.h: ENABLE_ARC_AXIS and ENABLE_CARRIAGE_AXIS (both true) let you
+//     bench-test one axis alone. With the arc off, GPIO 27 (arc EN) is driven HIGH first thing.
+//   - Calibration is sequential: the arc calibrates and goes home first, then (after its own 5 s
+//     countdown at boot) the carriage seeks OUT, measures the travel to IN and moves 5 mm inside
+//     IN. If the arc calibration fails or is cancelled the carriage does not start.
+//   - STOP stops BOTH axes (decelerate and hold). STOP & DISABLE stops and disables both. RESET
+//     recalibrates the arc, then the carriage. HOME stays arc-only. A fault on either axis stops and
+//     disables both until the board is reset. Web STOP needs WiFi: it is NOT an emergency stop.
+//   - CONCURRENT_AXES_ALLOWED (config.h, false): while one axis moves, commands for the other are refused.
+//
+// Everything below this block up to "Behaviour" is sketch 12's description, still true for the arc.
+//
 // On start-up the boom seeks BOTH optical sensors to learn its working area, then
 // goes HOME at the end chosen in config.h. The web page has:
 //   - START / STOP. START sends the boom in the CURRENT DIRECTION to the far
@@ -67,7 +82,7 @@
 // (seek the boundaries again), 'd' = hard stop and disable (reset the board to
 // restart), '?' = status.
 //
-// STATUS: UNTESTED on hardware. shake.h is host-tested by tools/shake_sim.
+// STATUS: UNTESTED on hardware. shake.h is host-tested by tools/shake_sim, carriage.h by tools/carriage_sim.
 //
 // SETUP: copy secrets.example.h to secrets.h and fill in your network details.
 //   cp secrets.example.h secrets.h
@@ -91,6 +106,7 @@
 #include <FastAccelStepper.h>
 #include "config.h"
 #include "shake.h"
+#include "carriage.h"
 #include "secrets.h"
 
 // OTA web update credentials (/update) live in secrets.h (gitignored; placeholders
@@ -147,6 +163,32 @@ enum AfterStop { AS_NONE, AS_FAR_FOUND, AS_HOME_FOUND, AS_TRIP };
 // What to do once a user STOP has brought the motor to rest.
 enum AfterHalt { AH_NONE, AH_HOME, AH_CALIBRATE, AH_DISABLE };
 
+// ---- Carriage axis types (the types must come before the first function: Arduino prototypes) ----
+enum CState {
+  C_DRIVER_FAIL,   // no driver answered at boot (or read-back failed): motor never enabled
+  C_WAIT_ARC,      // waiting for the arc axis to finish its calibration and be at home
+  C_BOOT_WAIT,     // 5 s countdown to the automatic calibration, motor disabled
+  C_IDLE,          // not calibrated, motor disabled: waiting for RESET
+  C_CAL_OUT,       // calibration, slow: towards the OUT sensor
+  C_CAL_MEASURE,   // calibration, slow: OUT sensor to IN sensor
+  C_MOVING,        // a move to a target inside the working range (see cPurpose)
+  C_STOPPING,      // forceStop issued at a sensor, waiting for the step queue to drain
+  C_HALTING,       // user STOP: decelerating
+  C_READY,         // calibrated, arrived, motor enabled (holding), waiting for a command
+  C_HALTED,        // user STOP (or unexpected sensor trip): at rest, holding, waiting
+  C_STOPPED,       // hard stop from serial 'd', disabled
+  C_FAULT,         // fault, disabled
+  C_DISABLED       // STOP & DISABLE: motor disabled, only RESET is accepted
+};
+static const char *CSTATE_NAMES[] = {
+  "DRIVER_FAIL", "WAIT_ARC", "BOOT_WAIT", "IDLE", "CAL_OUT", "CAL_MEASURE", "MOVING",
+  "STOPPING", "HALTING", "READY", "HALTED", "STOPPED", "FAULT", "DISABLED"
+};
+enum CPurpose { CP_NONE, CP_BACKOFF, CP_GOTO };
+static const char *CPURPOSE_NAMES[] = { "none", "backoff", "goto" };
+enum CAfterStop { CAS_NONE, CAS_OUT_FOUND, CAS_IN_FOUND, CAS_TRIP };
+enum CDir { C_TOWARD_IN, C_TOWARD_OUT };
+
 // Debounced optical limit sensor.
 struct Limit {
   const char *name;
@@ -160,6 +202,9 @@ Limit cwLimit  = { "CW",  PIN_LIMIT_CW,  CW_BLOCKED_IS_HIGH,  false, 0, 0 };
 Limit ccwLimit = { "CCW", PIN_LIMIT_CCW, CCW_BLOCKED_IS_HIGH, false, 0, 0 };
 Limit &homeLimit = HOME_AT_CW_END ? cwLimit : ccwLimit;
 Limit &farLimit  = HOME_AT_CW_END ? ccwLimit : cwLimit;
+// Carriage sensors (used only when ENABLE_CARRIAGE_AXIS).
+Limit inLimit  = { "IN",  PIN_LIMIT_IN,  CARRIAGE_IN_BLOCKED_IS_HIGH,  false, 0, 0 };
+Limit outLimit = { "OUT", PIN_LIMIT_OUT, CARRIAGE_OUT_BLOCKED_IS_HIGH, false, 0, 0 };
 
 // Shared with the web task (written by one side, read by the other).
 volatile State state = S_IDLE;
@@ -178,6 +223,23 @@ std::atomic<uint32_t> legSpeedHz(LEG_SPEED_DEFAULT_HZ);
 std::atomic<uint32_t> rampTimeMs(RAMP_TIME_DEFAULT_MS);
 std::atomic<uint32_t> shakeLevel(SHAKE_PRESET_DEFAULT);   // handheld feel preset, 0..SHAKE_PRESET_COUNT-1
 std::atomic<bool> otaActive(false);
+
+// Carriage state shared with the web task (written by one side, read by the other).
+volatile CState cState = C_IDLE;
+volatile CPurpose cPurpose = CP_NONE;
+volatile bool cCalibrated = false;
+volatile int32_t cTravelSteps = 0;       // measured IN sensor to OUT sensor
+volatile unsigned long cBootWaitStartMs = 0;
+volatile int cDriverAddr = -1;           // UART address the carriage driver answered on (-1 = none)
+const char *volatile cFaultReason = "";  // always points at a string literal
+const char *volatile cNotice = "";       // ditto; shown on the page, no quotes in it
+// Carriage requests. A move request is a target in 1/100 mm from the IN sensor, or one of the codes below.
+constexpr int32_t C_REQ_NONE = INT32_MIN, C_REQ_IN = -1, C_REQ_MID = -2, C_REQ_OUT = -3;
+std::atomic<int32_t> cMoveReq(C_REQ_NONE);
+std::atomic<bool> cStopRequested(false);
+std::atomic<bool> cResetRequested(false);
+std::atomic<bool> cDisableRequested(false);
+std::atomic<uint32_t> cSpeedMmps(CARRIAGE_SPEED_DEFAULT);   // read when a move STARTS, never mid-move
 
 // Motion state machine, only touched by loop().
 AfterStop afterStop = AS_NONE;
@@ -198,6 +260,10 @@ shake::Move shakeMove;          // handheld feel for the current RUN move (loop(
 unsigned long moveStartMs = 0;
 unsigned long stopStartMs = 0;
 unsigned long haltStartMs = 0;
+
+// Carriage hooks used by the arc code below (defined in the carriage section).
+static bool carriageMoving();       // the carriage is calibrating, moving, stopping or decelerating
+static bool carriageBlocksArc();    // ... and the arc must not start a move or a calibration now
 
 static Dir opposite(Dir d) { return d == TOWARD_HOME ? AWAY_FROM_HOME : TOWARD_HOME; }
 static Limit &limitFor(Dir d) { return d == TOWARD_HOME ? homeLimit : farLimit; }
@@ -283,14 +349,15 @@ static void printHelp() {
   Serial.println();
   Serial.println("Commands:");
   Serial.println("  g  START: travel to the end in the current direction (same as the START button)");
-  Serial.println("  s  STOP: decelerate and hold (same as the STOP button)");
-  Serial.println("  h  HOME: go to the home position (same as the HOME button)");
-  Serial.println("  r  RESET: seek both sensors again (same as the RESET button)");
-  Serial.println("  d  hard stop and disable the motor (reset the board to restart)");
+  Serial.println("  s  STOP: decelerate and hold, BOTH axes (same as the STOP button)");
+  Serial.println("  h  HOME: go to the home position (arc axis only; same as the HOME button)");
+  Serial.println("  r  RESET: seek both sensors again, arc first, then the carriage (same as the RESET button)");
+  Serial.println("  d  hard stop and disable BOTH motors (reset the board to restart)");
+  Serial.println("  i  carriage to the IN end   m  carriage to the middle   o  carriage to the OUT end");
   Serial.println("  ?  state, position, sensors and driver diagnostics");
 }
 
-static void printStatus() {
+static void printArcStatus() {
   uint32_t spd = legSpeedHz.load();
   uint32_t rmp = rampTimeMs.load();
   Serial.println();
@@ -766,6 +833,11 @@ static void doStop() {
 }
 
 static void doReset() {
+  if (carriageMoving()) {   // sequential calibration: never while the carriage moves
+    notice = "RESET refused: the carriage is moving. Press STOP first.";
+    Serial.println("RESET refused: the carriage is moving. Press STOP first.");
+    return;
+  }
   if (state == S_BOOT_WAIT || state == S_IDLE || state == S_DISABLED || isStationaryState()) {
     startCalibration();
   } else if (isMovingState()) {
@@ -779,6 +851,11 @@ static void doReset() {
 static void doHome() {
   if (!calibrated) {
     Serial.println("HOME ignored: boundaries not known yet. Use RESET.");
+    return;
+  }
+  if (carriageBlocksArc()) {
+    notice = "HOME refused: the carriage is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.";
+    Serial.println("HOME refused: the carriage is moving.");
     return;
   }
   if (isStationaryState()) {
@@ -795,6 +872,11 @@ static void doHome() {
 static void doStart() {
   if (!calibrated) {
     Serial.println("START ignored: boundaries not known yet. Use RESET.");
+    return;
+  }
+  if (carriageBlocksArc()) {
+    notice = "START refused: the carriage is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.";
+    Serial.println("START refused: the carriage is moving.");
     return;
   }
   if (isStationaryState()) {
@@ -852,12 +934,703 @@ static void processRequests() {
   if (startRequested.exchange(false)) doStart();
 }
 
+// ======================= Carriage axis =======================
+// The carriage (gantry) that slides along the boom arm, with its own driver (a second TMC2209 on
+// Serial1), stepper, two sensors and its own state machine. Position 0 = the IN sensor (nearest
+// the pole), counting up towards the OUT sensor. It reads the arc state (it calibrates after the
+// arc, and stops with it) but never changes the arc state machine; the one thing it calls is the
+// arc's fault(), because a fault on either axis stops and disables BOTH motors.
+
+FastAccelStepper *stepper2 = nullptr;
+// One driver object per possible UART address (0 to 3), all on Serial1. The address scan keeps the
+// one that answers in driver2. (They are never deleted: the library class has no virtual destructor.)
+TMC2209Stepper carriageDrivers[4] = {
+  TMC2209Stepper(&Serial1, CARRIAGE_R_SENSE, 0), TMC2209Stepper(&Serial1, CARRIAGE_R_SENSE, 1),
+  TMC2209Stepper(&Serial1, CARRIAGE_R_SENSE, 2), TMC2209Stepper(&Serial1, CARRIAGE_R_SENSE, 3)
+};
+TMC2209Stepper *driver2 = nullptr;
+
+CAfterStop cAfterStop = CAS_NONE;
+bool cAfterHaltDisable = false;      // a STOP & DISABLE is waiting for the deceleration to finish
+CDir cMoveDir = C_TOWARD_OUT;        // direction of the current move
+int32_t cLegStartPos = 0;            // position when this move began (leave check)
+bool cOtherCleared = false;          // the sensor we are leaving has read clear
+bool cHaltForced = false;            // a sensor tripped during the STOP deceleration
+bool cBootCountdown = false;         // the next calibration is the automatic one after boot: count down first
+unsigned long cMoveStartMs = 0;
+unsigned long cStopStartMs = 0;
+unsigned long cHaltStartMs = 0;
+
+static CDir cOpposite(CDir d) { return d == C_TOWARD_IN ? C_TOWARD_OUT : C_TOWARD_IN; }
+static Limit &cLimitFor(CDir d) { return d == C_TOWARD_IN ? inLimit : outLimit; }
+static const char *cEndName(CDir d) { return d == C_TOWARD_IN ? "IN" : "OUT"; }
+static int32_t cEdgePos(CDir d) { return d == C_TOWARD_OUT ? (int32_t)cTravelSteps : 0; }
+static uint32_t cSeekHz() { return carriage::speedHz(CARRIAGE_SEEK_SPEED_MMPS); }
+static int32_t cMaxSeekSteps() { return carriage::mmToSteps(CARRIAGE_MAX_SEEK_MM); }
+
+// Calibrating, moving, stopping at a sensor or decelerating.
+static bool cMovingState() {
+  CState s = cState;
+  return s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING || s == C_STOPPING || s == C_HALTING;
+}
+static bool cStationaryState() { CState s = cState; return s == C_READY || s == C_HALTED; }
+static bool cDead() { CState s = cState; return s == C_DRIVER_FAIL || s == C_FAULT || s == C_STOPPED; }
+
+static bool carriageMoving() { return ENABLE_CARRIAGE_AXIS && cMovingState(); }
+// The arc may not start a move or a calibration while the carriage is calibrating, stopping or
+// decelerating; and, unless CONCURRENT_AXES_ALLOWED, not while it moves either.
+static bool carriageBlocksArc() {
+  if (!ENABLE_CARRIAGE_AXIS) return false;
+  CState s = cState;
+  if (s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_STOPPING || s == C_HALTING) return true;
+  return !CONCURRENT_AXES_ALLOWED && s == C_MOVING;
+}
+static bool arcMoving() {
+  if (!ENABLE_ARC_AXIS) return false;
+  return isMovingState() || state == S_HALTING || state == S_STOPPING;
+}
+static bool arcDead() { return ENABLE_ARC_AXIS && (state == S_FAULT || state == S_DRIVER_FAIL); }
+
+// ---- Driver ----
+
+static bool configureCarriageDriver() {
+  Serial1.begin(UART_BAUD, SERIAL_8N1, PIN_UART2_RX, PIN_UART2_TX);
+  Serial.println("Carriage driver: scanning UART addresses 0 to 3 (MS1/MS2 state is not recorded)...");
+  for (uint8_t a = 0; a <= CARRIAGE_UART_ADDR_MAX; a++) {
+    TMC2209Stepper *d = &carriageDrivers[a];
+    d->begin();
+    delay(50);
+    uint32_t ioin = d->IOIN();
+    uint8_t version = (ioin >> 24) & 0xFF;
+    if (ioin == 0 || ioin == 0xFFFFFFFF) {
+      Serial.printf("  address %u: no reply\n", a);
+      continue;
+    }
+    Serial.printf("  address %u: replied, chip version 0x%02X\n", a, version);
+    if (version != CARRIAGE_CHIP_VERSION) {
+      Serial.printf("  address %u: wrong chip version (need 0x%02X), ignored\n", a, CARRIAGE_CHIP_VERSION);
+      continue;
+    }
+    driver2 = d;
+    cDriverAddr = a;
+    break;
+  }
+  if (!driver2) {
+    Serial.println("ERROR: no TMC2209 answered for the carriage. Check: the UART wiring (GPIO 22 direct, GPIO 23 through the 1k");
+    Serial.println("  resistor, both to the driver's single UART pin), that VM (12 V) is present BEFORE the ESP32 boots (the driver");
+    Serial.println("  does not answer without it), and the MS1/MS2 pins (they set the UART address).");
+    return false;
+  }
+  Serial.printf("Carriage driver answered on UART address %d.\n", cDriverAddr);
+
+  driver2->pdn_disable(true);        // use UART, not the PDN pin
+  driver2->I_scale_analog(false);    // current from UART, not VREF pot
+  driver2->mstep_reg_select(true);   // microsteps from UART, not MS1/MS2
+  driver2->toff(5);
+  driver2->microsteps(CARRIAGE_MICROSTEPS);
+  driver2->rms_current(CARRIAGE_RMS_CURRENT_MA);
+  driver2->en_spreadCycle(false);    // StealthChop: quiet
+  driver2->pwm_autoscale(true);
+
+  // Read back, as for the arc driver: microsteps exactly, current within 10 % (it is quantised).
+  int currentErr = absI((int32_t)driver2->rms_current() - (int32_t)CARRIAGE_RMS_CURRENT_MA);
+  bool ok = driver2->microsteps() == CARRIAGE_MICROSTEPS &&
+            currentErr <= (int)(CARRIAGE_RMS_CURRENT_MA / 10);
+  Serial.printf("Carriage configured: %u mA, %u microsteps -> %s\n",
+                driver2->rms_current(), driver2->microsteps(), ok ? "OK" : "READBACK MISMATCH");
+  return ok;
+}
+
+// ---- Motor control ----
+
+static void cHaltAndDisable() {
+  if (stepper2) {
+    stepper2->forceStop();
+    stepper2->disableOutputs();
+  }
+  digitalWrite(PIN_EN2, HIGH);     // belt and braces: EN HIGH = driver off
+}
+
+// Carriage fault only (used when the arc has already faulted, or by cFault()).
+static void cFaultOnly(const char *reason) {
+  cHaltAndDisable();
+  cFaultReason = reason;
+  cState = C_FAULT;
+  Serial.println();
+  Serial.printf("CARRIAGE FAULT: %s\n", reason);
+  Serial.printf("Carriage motor DISABLED. Position %ld, travel %ld steps. Reset the board to restart.\n",
+                stepper2 ? (long)stepper2->getCurrentPosition() : 0L, (long)cTravelSteps);
+}
+
+// A carriage fault stops and disables BOTH motors.
+static void cFault(const char *reason) {
+  cFaultOnly(reason);
+  if (ENABLE_ARC_AXIS && !arcDead()) fault("the carriage axis faulted (see the carriage message): both motors are disabled");
+}
+
+static void cDisableNow() {
+  cHaltAndDisable();
+  cPurpose = CP_NONE;
+  cAfterStop = CAS_NONE;
+  cAfterHaltDisable = false;
+  cHaltForced = false;
+  cCalibrated = false;
+  cNotice = "Carriage motor disabled. Move it by hand if needed, then press RESET to seek the sensors again.";
+  cState = C_DISABLED;
+  Serial.println("STOP & DISABLE: carriage motor DISABLED. Only RESET is accepted now.");
+}
+
+// Serial 'd': hard stop and disable, terminal until reset.
+static void cHardDisable() {
+  if (cState == C_FAULT) return;
+  cHaltAndDisable();
+  if (cState != C_DRIVER_FAIL) cState = C_STOPPED;
+  Serial.println("Disable: carriage motor DISABLED. Reset the board to restart.");
+}
+
+// Start an absolute move. Speed and acceleration are set here, once, and are NEVER changed during
+// the move (changing the acceleration mid-move can make FastAccelStepper overshoot).
+static bool cStartMoveTo(int32_t target, uint32_t hz) {
+  stepper2->setSpeedInHz(hz);
+  stepper2->setAcceleration(carriage::accelFor(hz));
+  MoveResultCode r = stepper2->moveTo(target);
+  cMoveStartMs = millis();
+  if (r != MOVE_OK) {
+    cFault("carriage moveTo() was rejected by FastAccelStepper");
+    return false;
+  }
+  return true;
+}
+
+// isRunning() may not have gone true yet in the first loop after moveTo(): grace time, as for the arc.
+static bool cMoveFinished() {
+  return !stepper2->isRunning() && (millis() - cMoveStartMs > 30);
+}
+
+static void cBeginLeg(CDir d) {
+  cMoveDir = d;
+  cLegStartPos = stepper2->getCurrentPosition();
+  cOtherCleared = !cLimitFor(cOpposite(d)).blocked;
+}
+
+static void cStartGoto(int32_t target, uint32_t hz, CPurpose p) {
+  CDir d = target >= stepper2->getCurrentPosition() ? C_TOWARD_OUT : C_TOWARD_IN;
+  cBeginLeg(d);
+  cPurpose = p;
+  if (cStartMoveTo(target, hz)) cState = C_MOVING;
+}
+
+// Calibration step 2: from the OUT sensor towards the IN sensor, slowly.
+static void cStartMeasure() {
+  cBeginLeg(C_TOWARD_IN);
+  Serial.printf("CARRIAGE MEASURE: towards the IN sensor at %.0f mm/s (max %ld steps)\n",
+                (double)CARRIAGE_SEEK_SPEED_MMPS, (long)cMaxSeekSteps());
+  if (cStartMoveTo(stepper2->getCurrentPosition() - cMaxSeekSteps(), cSeekHz())) cState = C_CAL_MEASURE;
+}
+
+// Calibration step 1: seek the OUT sensor, slowly. Position is set to 0 here as a temporary origin.
+static void cStartCalibration() {
+  cCalibrated = false;
+  cPurpose = CP_NONE;
+  cTravelSteps = 0;
+  cNotice = "";
+  cAfterHaltDisable = false;
+  stepper2->enableOutputs();
+  stepper2->setCurrentPosition(0);
+  Serial.println();
+  Serial.println("CARRIAGE CALIBRATE: motor ENABLED. Seeking both sensors to find the travel.");
+  if (outLimit.blocked) {
+    Serial.println("  OUT sensor already blocked, treating it as found.");
+    cStartMeasure();
+    return;
+  }
+  cBeginLeg(C_TOWARD_OUT);
+  Serial.printf("CARRIAGE SEEK: towards the OUT sensor at %.0f mm/s (max %ld steps)\n",
+                (double)CARRIAGE_SEEK_SPEED_MMPS, (long)cMaxSeekSteps());
+  if (cStartMoveTo(cMaxSeekSteps(), cSeekHz())) cState = C_CAL_OUT;
+}
+
+// A sensor tripped: stop abruptly, then handle it once the queue drains.
+static void cStopAtLimit(CAfterStop what) {
+  stepper2->forceStop();
+  cAfterStop = what;
+  cStopStartMs = millis();
+  cState = C_STOPPING;
+}
+
+static void cResyncToEdge(CDir d, int32_t pos) {
+  int32_t expected = cEdgePos(d);
+  int32_t err = pos - expected;
+  Serial.printf("  carriage %s sensor at %ld steps (expected %ld, error %ld)\n",
+                cEndName(d), (long)pos, (long)expected, (long)err);
+  if (absI(err) > carriage::mmToSteps(CARRIAGE_ERROR_REZERO_MM)) {
+    stepper2->setCurrentPosition(expected);
+    Serial.printf("  error above %ld steps: carriage position re-zeroed to %ld\n",
+                  (long)carriage::mmToSteps(CARRIAGE_ERROR_REZERO_MM), (long)expected);
+  }
+}
+
+// The carriage has really stopped on a sensor (position is valid now).
+static void cHandleStopped() {
+  int32_t pos = stepper2->getCurrentPosition();
+  CAfterStop what = cAfterStop;
+  cAfterStop = CAS_NONE;
+  switch (what) {
+    case CAS_OUT_FOUND:
+      stepper2->setCurrentPosition(0);
+      Serial.println("OUT sensor found. Temporary origin set.");
+      cStartMeasure();
+      break;
+
+    case CAS_IN_FOUND: {
+      int32_t travel = -pos;    // moved towards IN, so the position went negative
+      Serial.printf("IN sensor found. Carriage travel = %ld steps = %.1f mm (at the calculated %.0f steps/mm)\n",
+                    (long)travel, (double)carriage::stepsToMm(travel), (double)CARRIAGE_STEPS_PER_MM);
+      if (travel < carriage::mmToSteps(CARRIAGE_MIN_TRAVEL_MM)) {
+        cFault("carriage travel is below CARRIAGE_MIN_TRAVEL_MM: check the sensors and wiring");
+        return;
+      }
+      if (travel > carriage::mmToSteps(CARRIAGE_MAX_TRAVEL_MM)) {
+        cFault("carriage travel is above CARRIAGE_MAX_TRAVEL_MM: check the sensors, or CARRIAGE_STEPS_PER_MM");
+        return;
+      }
+      stepper2->setCurrentPosition(0);   // 0 = the IN sensor
+      cTravelSteps = travel;
+      cCalibrated = true;
+      Serial.printf("Carriage working range: %ld to %ld steps (%.1f to %.1f mm from the IN sensor). Moving to the IN end.\n",
+                    (long)carriage::inPos(), (long)carriage::outPos(travel),
+                    (double)carriage::stepsToMm(carriage::inPos()), (double)carriage::stepsToMm(carriage::outPos(travel)));
+      cStartGoto(carriage::inPos(), cSeekHz(), CP_BACKOFF);
+      break;
+    }
+
+    case CAS_TRIP:
+      Serial.printf("UNEXPECTED: the carriage %s sensor tripped during a move towards it. Stopped.\n", cEndName(cMoveDir));
+      cResyncToEdge(cMoveDir, pos);
+      cPurpose = CP_NONE;
+      cNotice = "A carriage sensor tripped inside the working range (lost steps, or a sensor was moved). Position re-synced. Press RESET if you moved a sensor.";
+      cState = C_HALTED;
+      break;
+
+    default:
+      cFault("internal error: the carriage stopped with nothing to do");
+      break;
+  }
+}
+
+// A normal carriage move reached its target.
+static void cArrived() {
+  CPurpose p = cPurpose;
+  cPurpose = CP_NONE;
+  Serial.printf("Carriage arrived at %ld steps (%.1f mm from the IN sensor).\n",
+                (long)stepper2->getCurrentPosition(), (double)carriage::stepsToMm(stepper2->getCurrentPosition()));
+  switch (p) {
+    case CP_BACKOFF:
+      Serial.println("Carriage calibration complete. At the IN end. Motor holding.");
+      cState = C_READY;
+      break;
+    case CP_GOTO:
+      cState = C_READY;
+      break;
+    default:
+      cFault("internal error: the carriage arrived with no purpose");
+      break;
+  }
+}
+
+// Checks for the moving states. Sensors have already been updated.
+static void cCheckMotion() {
+  Limit &ahead = cLimitFor(cMoveDir);
+  Limit &behind = cLimitFor(cOpposite(cMoveDir));
+
+  if (!behind.blocked) {
+    cOtherCleared = true;
+  } else if (cOtherCleared ||
+             absI(stepper2->getCurrentPosition() - cLegStartPos) > carriage::mmToSteps(CARRIAGE_LEAVE_MAX_MM)) {
+    if (cState == C_CAL_OUT) {
+      cFault("wrong limit: the IN sensor is blocked while seeking OUT. Flip CARRIAGE_IN_IS_DIR_HIGH in config.h "
+             "(or check the sensor wiring and polarity)");
+    } else {
+      cFault("wrong limit: a carriage sensor behind the carriage is blocked. Check CARRIAGE_IN_IS_DIR_HIGH, "
+             "the sensor wiring and the polarity");
+    }
+    return;
+  }
+
+  if (ahead.blocked) {
+    switch (cState) {
+      case C_CAL_OUT:     cStopAtLimit(CAS_OUT_FOUND); break;
+      case C_CAL_MEASURE: cStopAtLimit(CAS_IN_FOUND);  break;
+      case C_MOVING:      cStopAtLimit(CAS_TRIP);      break;
+      default:            break;
+    }
+    return;
+  }
+
+  if (cMoveFinished()) {
+    switch (cState) {
+      case C_MOVING:
+        cArrived();
+        break;
+      case C_CAL_OUT:
+        cFault("the carriage OUT sensor was not reached within CARRIAGE_MAX_SEEK_MM");
+        break;
+      case C_CAL_MEASURE:
+        cFault("the carriage IN sensor was not reached within CARRIAGE_MAX_SEEK_MM");
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// ---- Carriage user commands ----
+
+static void cBeginHalt() {
+  cHaltForced = false;
+  cHaltStartMs = millis();
+  stepper2->stopMove();
+  cState = C_HALTING;
+  Serial.println("STOP: carriage decelerating");
+}
+
+// While decelerating after a STOP. A sensor tripping on the way stops the motor at once.
+static void cCheckHalting() {
+  if (!cHaltForced && cLimitFor(cMoveDir).blocked) {
+    stepper2->forceStop();
+    cHaltForced = true;
+    Serial.printf("Carriage %s sensor tripped while stopping: forced stop\n", cEndName(cMoveDir));
+  }
+  unsigned long haltTimeoutMs = (unsigned long)(CARRIAGE_RAMP_TIME_S * 1000.0f) + HALT_TIMEOUT_MARGIN_MS;
+  if (haltTimeoutMs < HALT_TIMEOUT_MS) haltTimeoutMs = HALT_TIMEOUT_MS;
+
+  if (!stepper2->isRunning() && millis() - cHaltStartMs > 30) {
+    if (cHaltForced && cCalibrated && cPurpose != CP_NONE) {
+      cResyncToEdge(cMoveDir, stepper2->getCurrentPosition());
+      cNotice = "A carriage sensor tripped inside the working range (lost steps, or a sensor was moved). Position re-synced. Press RESET if you moved a sensor.";
+    }
+    cPurpose = CP_NONE;
+    cState = C_HALTED;
+    Serial.printf("Carriage STOPPED at %ld steps. Motor still enabled (holding). Waiting for a command.\n",
+                  (long)stepper2->getCurrentPosition());
+    if (cAfterHaltDisable) {
+      cAfterHaltDisable = false;
+      cDisableNow();
+    }
+  } else if (millis() - cHaltStartMs > haltTimeoutMs) {
+    cFault("the carriage motor did not come to rest after STOP");
+  }
+}
+
+static void cRefuse(const char *why) {
+  cNotice = why;
+  Serial.printf("Carriage command refused: %s\n", why);
+}
+
+static void cDoStop() {
+  CState s = cState;
+  if (s == C_WAIT_ARC || s == C_BOOT_WAIT) {
+    cBootCountdown = false;
+    cState = C_IDLE;
+    cNotice = "Carriage calibration cancelled. Press RESET to calibrate.";
+    Serial.println("STOP: carriage calibration cancelled. Press RESET to calibrate.");
+  } else if (s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING) {
+    cAfterHaltDisable = false;
+    cBeginHalt();
+  }
+  // C_HALTING: already stopping. Nothing else is queued except a DISABLE, which a STOP never cancels.
+}
+
+static void cDoReset() {
+  if (cMovingState()) {
+    cRefuse("RESET refused: the carriage is moving. Press STOP first.");
+    return;
+  }
+  cCalibrated = false;
+  cPurpose = CP_NONE;
+  cBootCountdown = false;
+  cNotice = "";
+  cState = C_WAIT_ARC;   // the arc calibrates first (if it is enabled); then the carriage starts at once
+  Serial.println("CARRIAGE RESET: waiting for the arc axis to be calibrated and at rest, then seeking the sensors.");
+}
+
+// STOP & DISABLE: decelerate on the ramp, then switch the driver off. At rest it is immediate.
+static void cDoDisable() {
+  if (cDead()) return;
+  CState s = cState;
+  if (s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING) {
+    cAfterHaltDisable = true;
+    cBeginHalt();
+    Serial.println("STOP & DISABLE: carriage decelerating, then the motor will be disabled.");
+  } else if (s == C_HALTING && !cAfterHaltDisable) {
+    cAfterHaltDisable = true;
+  } else {
+    cDisableNow();
+  }
+}
+
+// IN / MID / OUT / go to a position. req is a target in 1/100 mm from the IN sensor, or a C_REQ_ code.
+static void cDoMove(int32_t req) {
+  if (!cCalibrated) {
+    cRefuse("Carriage not calibrated yet: use RESET.");
+    return;
+  }
+  if (!cStationaryState()) {
+    cRefuse("The carriage is busy: press STOP first.");
+    return;
+  }
+  if (!CONCURRENT_AXES_ALLOWED && arcMoving()) {
+    cRefuse("Refused: the arc axis is moving (CONCURRENT_AXES_ALLOWED is false). Press STOP or wait.");
+    return;
+  }
+  int32_t travel = cTravelSteps;
+  int32_t target;
+  if (req == C_REQ_IN) target = carriage::inPos();
+  else if (req == C_REQ_MID) target = carriage::midPos(travel);
+  else if (req == C_REQ_OUT) target = carriage::outPos(travel);
+  else target = carriage::clampTarget(carriage::mmToSteps((float)req / 100.0f), travel);
+  uint32_t hz = carriage::speedHz((float)cSpeedMmps.load());
+  cNotice = "";
+  Serial.printf("CARRIAGE GOTO: %ld steps (%.1f mm from IN, radius %.1f mm) at %lu mm/s = %lu Hz, about %.1f s\n",
+                (long)target, (double)carriage::stepsToMm(target), (double)carriage::radiusMm(carriage::stepsToMm(target)),
+                (unsigned long)cSpeedMmps.load(), (unsigned long)hz,
+                (double)carriage::moveSeconds((float)absI(target - stepper2->getCurrentPosition()), hz));
+  cStartGoto(target, hz, CP_GOTO);
+}
+
+static void cProcessRequests() {
+  if (cDisableRequested.exchange(false)) cDoDisable();   // acts at once, in any state
+  if (otaActive.load()) {
+    cStopRequested.store(false);
+    cResetRequested.store(false);
+    cMoveReq.store(C_REQ_NONE);
+    return;
+  }
+  if (cState == C_DISABLED) {   // only RESET is accepted
+    cStopRequested.store(false);
+    cMoveReq.store(C_REQ_NONE);
+    if (cResetRequested.exchange(false)) cDoReset();
+    return;
+  }
+  if (cState == C_STOPPING) return;   // a sensor trip is being handled: requests stay pending
+  if (cStopRequested.exchange(false))  cDoStop();   // STOP first, so it wins over anything that arrived with it
+  if (cResetRequested.exchange(false)) cDoReset();
+  int32_t req = cMoveReq.exchange(C_REQ_NONE);
+  if (req != C_REQ_NONE) cDoMove(req);
+}
+
+// Waiting for the arc to finish its calibration. The carriage starts only when the arc is
+// calibrated and at rest (READY); a cancelled or failed arc calibration cancels the carriage's.
+static void cWaitForArc() {
+  if (ENABLE_ARC_AXIS) {
+    State s = state;
+    bool resetPending = resetRequested.load();   // an arc RESET is queued but not yet executed
+    bool arcReady = s == S_READY && calibrated && !resetPending;
+    if (!arcReady) {
+      bool arcWorking = resetPending || s == S_BOOT_WAIT || s == S_CAL_FAR || s == S_CAL_MEASURE ||
+                        s == S_MOVING || s == S_STOPPING || s == S_HALTING;
+      if (!arcWorking) {
+        cBootCountdown = false;
+        cState = C_IDLE;
+        cNotice = "The arc axis is not calibrated (cancelled or stopped), so the carriage did not start. Press RESET.";
+        Serial.println("Carriage: the arc axis is not calibrated and at rest, so the carriage will not start. Press RESET.");
+      }
+      return;
+    }
+  }
+  if (cBootCountdown) {
+    cBootCountdown = false;
+    cBootWaitStartMs = millis();
+    cState = C_BOOT_WAIT;
+    Serial.printf("The CARRIAGE will START MOVING BY ITSELF in %lu s to seek both its sensors. "
+                  "Press STOP on the page (or send 's') to cancel.\n", BOOT_CALIBRATE_DELAY_MS / 1000);
+  } else {
+    cStartCalibration();
+  }
+}
+
+// The carriage's part of loop(). Never blocks.
+static void carriageLoop() {
+  // The arc faulted (or its driver failed): the carriage stops and disables too.
+  if (arcDead() && !cDead()) {
+    cFaultOnly("the arc axis faulted (or its driver failed): both motors are disabled");
+  }
+  if (cDead()) return;
+
+  // Both beams blocked at once can only be a wiring/polarity problem.
+  if (cState != C_DISABLED && inLimit.blocked && outLimit.blocked) {
+    cFault("wrong limit: both carriage sensors blocked at once. Check the sensor wiring and polarity");
+    return;
+  }
+
+  cProcessRequests();
+
+  switch (cState) {
+    case C_WAIT_ARC:
+      cWaitForArc();
+      break;
+
+    case C_BOOT_WAIT:
+      // After the countdown go back to waiting for the arc, so the carriage never starts while the arc moves.
+      if (!otaActive.load() && millis() - cBootWaitStartMs >= BOOT_CALIBRATE_DELAY_MS) cState = C_WAIT_ARC;
+      break;
+
+    case C_MOVING:
+    case C_CAL_OUT:
+    case C_CAL_MEASURE:
+      cCheckMotion();
+      break;
+
+    case C_STOPPING:
+      if (!stepper2->isRunning()) {
+        cHandleStopped();
+      } else if (millis() - cStopStartMs > 1000) {
+        cFault("the carriage motor did not stop after forceStop()");
+      }
+      break;
+
+    case C_HALTING:
+      cCheckHalting();
+      break;
+
+    default:   // C_IDLE, C_READY, C_HALTED, C_DISABLED: nothing moves
+      break;
+  }
+}
+
+// OTA is permitted only when the carriage motor is stopped and disabled.
+static bool carriageSafeForOta() {
+  if (!ENABLE_CARRIAGE_AXIS) return true;
+  CState s = cState;
+  bool safe = (s == C_IDLE || s == C_DISABLED || s == C_STOPPED || s == C_FAULT || s == C_DRIVER_FAIL);
+  if (!safe) return false;
+  if (stepper2 && stepper2->isRunning()) return false;
+  return true;
+}
+
+static void printCarriageStatus() {
+  Serial.println();
+  Serial.printf("CARRIAGE state: %s  purpose: %s  calibrated: %s  position: %ld steps  moving: %s  speed: %lu mm/s\n",
+                CSTATE_NAMES[cState], CPURPOSE_NAMES[cPurpose], cCalibrated ? "yes" : "no",
+                (long)stepper2->getCurrentPosition(), stepper2->isRunning() ? "yes" : "no",
+                (unsigned long)cSpeedMmps.load());
+  float posMm = carriage::stepsToMm(stepper2->getCurrentPosition());
+  Serial.printf("  position %.1f mm from the IN sensor, radius %.1f mm (RADIUS_AT_IN_END_MM = %.1f, TBD: user to measure)\n",
+                (double)posMm, (double)carriage::radiusMm(posMm), (double)RADIUS_AT_IN_END_MM);
+  if (cCalibrated) {
+    int32_t t = cTravelSteps;
+    Serial.printf("  travel (sensor to sensor): %ld steps = %.1f mm (at the CALCULATED %.0f steps/mm)  working range: %.1f to %.1f mm\n",
+                  (long)t, (double)carriage::stepsToMm(t), (double)CARRIAGE_STEPS_PER_MM,
+                  (double)carriage::stepsToMm(carriage::inPos()), (double)carriage::stepsToMm(carriage::outPos(t)));
+  }
+  Serial.println("  carriage sensors (confirm the polarity here):");
+  printSensorLine(inLimit, "IN end");
+  printSensorLine(outLimit, "OUT end");
+  if (!driver2) {
+    Serial.println("  carriage driver: none answered at boot");
+    return;
+  }
+  uint32_t drv = driver2->DRV_STATUS();
+  if (drv == 0 || drv == 0xFFFFFFFF) {
+    Serial.println("  carriage driver: no valid UART reply (check wiring / 12 V)");
+    return;
+  }
+  Serial.printf("  carriage driver (UART address %d): rms_current %u mA, microsteps %u, cs_actual %u\n",
+                cDriverAddr, driver2->rms_current(), driver2->microsteps(), driver2->cs_actual());
+  Serial.printf("    over-temp: %u  pre-warn: %u   short to GND A:%u B:%u   short to supply A:%u B:%u   open load A:%u B:%u\n",
+                driver2->ot(), driver2->otpw(), driver2->s2ga(), driver2->s2gb(), driver2->s2vsa(), driver2->s2vsb(),
+                driver2->ola(), driver2->olb());
+}
+
+// The carriage fields of the status JSON (a fragment that starts with a comma, no closing brace).
+static int carriageJson(char *buf, size_t n) {
+  if (!ENABLE_CARRIAGE_AXIS) {
+    if (n > 0) buf[0] = '\0';
+    return 0;
+  }
+  bool cal = cCalibrated;
+  int32_t t = cTravelSteps;
+  int32_t pos = stepper2 ? stepper2->getCurrentPosition() : 0;
+  float posMm = carriage::stepsToMm(pos);
+  long ccount = 0;
+  if (cState == C_BOOT_WAIT) {
+    unsigned long elapsed = millis() - cBootWaitStartMs;
+    ccount = elapsed >= BOOT_CALIBRATE_DELAY_MS ? 0 : (long)((BOOT_CALIBRATE_DELAY_MS - elapsed) / 1000 + 1);
+  }
+  return snprintf(buf, n,
+           ",\"cstate\":\"%s\",\"cpurpose\":\"%s\",\"ccal\":%d,\"cpos\":%.2f,\"cradius\":%.2f,"
+           "\"clo\":%.2f,\"chi\":%.2f,\"ctravel\":%.2f,\"cspeed\":%lu,\"cmin\":%lu,\"cmax\":%lu,"
+           "\"cr0\":%.1f,\"cconc\":%d,\"cspm\":%.1f,\"caddr\":%d,\"ccount\":%ld,"
+           "\"cfault\":\"%s\",\"cnotice\":\"%s\"",
+           CSTATE_NAMES[cState], CPURPOSE_NAMES[cPurpose], cal ? 1 : 0, (double)posMm,
+           (double)carriage::radiusMm(posMm),
+           cal ? (double)carriage::stepsToMm(carriage::inPos()) : 0.0,
+           cal ? (double)carriage::stepsToMm(carriage::outPos(t)) : 0.0,
+           cal ? (double)carriage::stepsToMm(t) : 0.0,
+           (unsigned long)cSpeedMmps.load(), (unsigned long)CARRIAGE_SPEED_MIN, (unsigned long)CARRIAGE_SPEED_MAX,
+           (double)RADIUS_AT_IN_END_MM, CONCURRENT_AXES_ALLOWED ? 1 : 0, (double)CARRIAGE_STEPS_PER_MM,
+           cDriverAddr, ccount, (const char *)cFaultReason, (const char *)cNotice);
+}
+
+// Carriage hardware and state at boot. Called from setup() after engine.init().
+static void carriageSetup() {
+  bool driverOk = configureCarriageDriver();
+  stepper2 = engine.stepperConnectToPin(PIN_STEP2);
+  if (!stepper2) {
+    Serial.println("ERROR: could not attach the carriage stepper to the STEP2 pin. Halting.");
+    while (true) delay(1000);
+  }
+  // Position counts UP towards the OUT end, which is the DIR level opposite to "towards IN".
+  stepper2->setDirectionPin(PIN_DIR2, !CARRIAGE_IN_IS_DIR_HIGH);
+  stepper2->setEnablePin(PIN_EN2);     // active low by default
+  stepper2->setAutoEnable(false);      // we enable/disable explicitly
+  stepper2->disableOutputs();
+  stepper2->setCurrentPosition(0);
+
+  Serial.printf("Carriage: %u mA, %u microsteps, %.0f steps/mm (CALCULATED, not calibrated), travel limit %.0f mm, "
+                "seek %.0f mm/s, speed %lu to %lu mm/s (default %lu), ramp %.2f s\n",
+                CARRIAGE_RMS_CURRENT_MA, CARRIAGE_MICROSTEPS, (double)CARRIAGE_STEPS_PER_MM,
+                (double)CARRIAGE_MAX_TRAVEL_MM, (double)CARRIAGE_SEEK_SPEED_MMPS, (unsigned long)CARRIAGE_SPEED_MIN,
+                (unsigned long)CARRIAGE_SPEED_MAX, (unsigned long)CARRIAGE_SPEED_DEFAULT, (double)CARRIAGE_RAMP_TIME_S);
+  Serial.printf("Carriage DIR: towards IN = DIR %s (CARRIAGE_IN_IS_DIR_HIGH, unverified). Concurrent axes: %s\n",
+                CARRIAGE_IN_IS_DIR_HIGH ? "HIGH" : "LOW", CONCURRENT_AXES_ALLOWED ? "ALLOWED (untested)" : "no");
+  Serial.println("Carriage sensors (raw state at boot; polarity NOT confirmed):");
+  printSensorLine(inLimit, "IN end");
+  printSensorLine(outLimit, "OUT end");
+
+  if (!driverOk) {
+    cState = C_DRIVER_FAIL;
+    cFaultReason = "the carriage driver did not answer or failed its read-back: check the wiring, the 1k resistor, VM power and MS1/MS2";
+    Serial.println();
+    Serial.println("Carriage driver FAILED: neither motor will be enabled. Fix the driver and reset the board.");
+    if (ENABLE_ARC_AXIS) {   // a fault on either axis stops both: keep the arc from calibrating too
+      state = S_DRIVER_FAIL;
+      notice = "The carriage driver failed, so the arc motor was not enabled either. See the carriage section.";
+    }
+    return;
+  }
+  if (AUTO_CALIBRATE_ON_BOOT) {
+    cBootCountdown = true;
+    cState = C_WAIT_ARC;   // the arc calibrates first; then the carriage counts down and starts
+    if (!ENABLE_ARC_AXIS) {   // nothing to wait for: count down from now
+      cBootCountdown = false;
+      cBootWaitStartMs = millis();
+      cState = C_BOOT_WAIT;
+      Serial.printf("The CARRIAGE will START MOVING BY ITSELF in %lu s to seek both its sensors. "
+                    "Press STOP on the page (or send 's') to cancel.\n", BOOT_CALIBRATE_DELAY_MS / 1000);
+    }
+  } else {
+    cState = C_IDLE;
+    Serial.println("Carriage ready. Motor disabled. Press RESET on the web page (or send 'r') to calibrate (the arc first).");
+  }
+}
+
 // ---- Web ----
 
 const char PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Boom (12)</title>
+<title>Boom (13)</title>
 <style>
   body { font-family: sans-serif; text-align: center; margin: 1.5em; }
   button { border: 0; border-radius: 0.3em; color: #fff; background: #888; }
@@ -881,9 +1654,22 @@ const char PAGE[] PROGMEM = R"rawliteral(
   #msg { font-size: 1.3em; margin: 1em 0; min-height: 2.6em; }
   #notice { color: #b71c1c; margin: 0.5em 0; }
   #info { color: #555; line-height: 1.5; }
+  .sec { margin: 2em auto 0; max-width: 480px; border-top: 3px solid #bbb; padding-top: 1em; }
+  #cstop { display: block; width: 100%; font-size: 2.2em; padding: 0.8em 0.2em; background: #c62828; margin: 0.5em 0; }
+  #cgo { display: block; width: 100%; font-size: 2em; padding: 0.7em 0.2em; background: #2a8a2a; }
+  #crow, #cxtra { margin: 1em auto; display: flex; gap: 1em; }
+  #crow button, #cxtra button { flex: 1; font-size: 1.6em; padding: 0.8em 0.2em; touch-action: manipulation; }
+  #crow button { background: #1565c0; }
+  #cres { background: #ef6c00; }
+  #cdis { background: #212121; }
+  #crval, #csval { font-size: 2em; }
+  #cmsg { font-size: 1.3em; margin: 0.8em 0; min-height: 2.6em; }
+  #cnotice { color: #b71c1c; margin: 0.5em 0; min-height: 1.4em; }
+  #cinfo { color: #555; line-height: 1.5; }
   #ver { color: #777; font-size: 0.8em; line-height: 1.5; margin-top: 2em; white-space: pre-line; }
 </style></head><body>
-<h1>Boom (12)</h1>
+<h1>Boom (13)</h1>
+<div id="arcsec">
 <div id="msg">Connecting...</div>
 <button id="go" disabled>...</button>
 <div id="row">
@@ -905,6 +1691,33 @@ const char PAGE[] PROGMEM = R"rawliteral(
 </div>
 <div id="notice"></div>
 <div id="info"></div>
+</div>
+<div id="carsec" class="sec" style="display:none">
+  <h2>Radius (carriage)</h2>
+  <div id="cmsg"></div>
+  <button id="cstop">STOP (both axes)</button>
+  <div class="sliderbox">
+    <div>Radius target: <span id="crval">-</span> mm</div>
+    <input id="cr" type="range" min="0" max="1" step="1" value="0" disabled>
+  </div>
+  <button id="cgo" disabled>GO</button>
+  <div id="crow">
+    <button id="cin" disabled>IN</button>
+    <button id="cmid" disabled>MID</button>
+    <button id="cout" disabled>OUT</button>
+  </div>
+  <div class="sliderbox">
+    <div>Carriage speed: <span id="csval">-</span> mm/s</div>
+    <input id="cs" type="range" min="1" max="2" step="1" value="1">
+    <small>A speed change applies to the next move, not the one under way.</small>
+  </div>
+  <div id="cxtra" style="display:none">
+    <button id="cres" disabled>RESET</button>
+    <button id="cdis" disabled>STOP &amp; DISABLE</button>
+  </div>
+  <div id="cnotice"></div>
+  <div id="cinfo"></div>
+</div>
 <div id="ver"></div>
 <script>
 var st = null, draggingSpeed = false, draggingRamp = false;
@@ -1021,6 +1834,7 @@ function render(s, fromPoll) {
   buildShake(s);
   paintShake(shownLevel(s, fromPoll), s);
   updateSweepLabel(s);
+  renderCar(s);
   document.getElementById('notice').textContent = s.notice;
   var info = 'Home: ' + s.home + ' end | up ' + s.up + ' s';
   if (s.cal) {
@@ -1069,6 +1883,91 @@ ramp.addEventListener('change', function () {
   fetch('/ramp?ms=' + ramp.value).then(function () { draggingRamp = false; poll(); },
                                        function () { draggingRamp = false; });
 });
+// ---- Carriage section ----
+var arcsec = document.getElementById('arcsec'), carsec = document.getElementById('carsec');
+var cmsg = document.getElementById('cmsg'), cinfo = document.getElementById('cinfo');
+var cr = document.getElementById('cr'), crv = document.getElementById('crval');
+var cs = document.getElementById('cs'), csv = document.getElementById('csval');
+var cgo = document.getElementById('cgo'), cin = document.getElementById('cin');
+var cmid = document.getElementById('cmid'), cout = document.getElementById('cout');
+var cstop = document.getElementById('cstop'), cres = document.getElementById('cres'), cdis = document.getElementById('cdis');
+var draggingCS = false, crTouched = false, cst = null;
+var CDEAD = ['FAULT', 'STOPPED', 'DRIVER_FAIL'];
+var CTEXT = {
+  WAIT_ARC: 'Waiting for the arc axis to finish calibrating.',
+  IDLE: 'Carriage not calibrated. Press RESET (the arc axis calibrates first).',
+  HALTING: 'Stopping...',
+  READY: 'At rest, holding.',
+  HALTED: 'Stopped (motor holding).',
+  STOPPING: 'A sensor tripped, stopping...',
+  STOPPED: 'Hard-stopped from serial. Reset the board.',
+  FAULT: 'FAULT. Both motors disabled. Reset the board.',
+  DRIVER_FAIL: 'Carriage driver check failed. Neither motor was enabled. Fix and reset the board.',
+  DISABLED: 'Carriage motor DISABLED. Only RESET is accepted.',
+  CAL_OUT: 'Calibrating: seeking the OUT sensor...',
+  CAL_MEASURE: 'Calibrating: measuring to the IN sensor...',
+  MOVING: 'Moving...'
+};
+function ctext(s) {
+  if (s.cstate === 'BOOT_WAIT') return 'Carriage calibrates by itself in ' + s.ccount + ' s. STOP cancels.';
+  var t = CTEXT[s.cstate] || s.cstate;
+  if (s.cstate === 'FAULT' && s.cfault) t += ' ' + s.cfault;
+  if (s.cstate === 'DRIVER_FAIL' && s.cfault) t += ' ' + s.cfault;
+  return t;
+}
+function renderCar(s) {
+  arcsec.style.display = s.arc ? '' : 'none';
+  carsec.style.display = s.car ? '' : 'none';
+  if (!s.car) return;
+  cst = s;
+  var ready = s.ccal && (s.cstate === 'READY' || s.cstate === 'HALTED');
+  var dead = CDEAD.indexOf(s.cstate) >= 0;
+  cmsg.textContent = ctext(s);
+  cgo.disabled = cin.disabled = cmid.disabled = cout.disabled = !ready;
+  cstop.disabled = dead;
+  cx.style.display = s.arc ? 'none' : 'flex';
+  cres.disabled = dead;
+  cdis.disabled = dead || s.cstate === 'DISABLED';
+  var lo = Math.ceil(s.cr0 + s.clo), hi = Math.floor(s.cr0 + s.chi);
+  cr.disabled = !(s.ccal && hi > lo);
+  if (s.ccal && hi > lo) { cr.min = lo; cr.max = hi; }
+  if (!crTouched && s.ccal) { cr.value = Math.round(s.cradius); crv.textContent = cr.value; }
+  if (!s.ccal) crv.textContent = '-';
+  cs.min = s.cmin; cs.max = s.cmax;
+  if (!draggingCS) { cs.value = s.cspeed; csv.textContent = s.cspeed; }
+  document.getElementById('cnotice').textContent = s.cnotice;
+  var t = 'Position ' + s.cpos.toFixed(1) + ' mm from the IN sensor, radius ' + s.cradius.toFixed(1) + ' mm';
+  if (s.ccal) t += '<br>Working range ' + s.clo.toFixed(1) + ' to ' + s.chi.toFixed(1) + ' mm from IN (radius ' +
+    (s.cr0 + s.clo).toFixed(1) + ' to ' + (s.cr0 + s.chi).toFixed(1) + ' mm), measured travel ' + s.ctravel.toFixed(1) + ' mm';
+  t += '<br>radius = ' + s.cr0.toFixed(1) + ' mm + position' +
+    (s.cr0 === 0 ? ' (the offset RADIUS_AT_IN_END_MM is not measured yet, so the radius shown is just the position)' : '');
+  if (!s.cconc) t += '<br>While one axis moves, commands for the other are refused.';
+  t += '<br><small>Distances use a CALCULATED ' + s.cspm.toFixed(0) + ' steps/mm, not yet calibrated. Driver UART address ' + s.caddr + '.</small>';
+  cinfo.innerHTML = t;
+}
+var cx = document.getElementById('cxtra');
+function ccmd(url) { fetch(url).then(poll, poll); }
+cstop.onclick = function () { ccmd('/stop'); };
+cin.onclick = function () { ccmd('/c/in'); };
+cmid.onclick = function () { ccmd('/c/mid'); };
+cout.onclick = function () { ccmd('/c/out'); };
+cgo.onclick = function () {
+  if (!cst) return;
+  var mm = Math.round((Number(cr.value) - cst.cr0) * 10) / 10;
+  crTouched = false;
+  ccmd('/c/goto?mm=' + mm);
+};
+cres.onclick = function () {
+  if (confirm('RESET: the boom and then the carriage will move slowly to their ends to find their boundaries again. Continue?')) ccmd('/reset');
+};
+cdis.onclick = function () { ccmd('/disable'); };
+cr.addEventListener('input', function () { crTouched = true; crv.textContent = cr.value; });
+cs.addEventListener('pointerdown', function () { draggingCS = true; });
+cs.addEventListener('input', function () { draggingCS = true; csv.textContent = cs.value; });
+cs.addEventListener('change', function () {
+  fetch('/c/speed?mmps=' + cs.value).then(function () { draggingCS = false; poll(); },
+                                          function () { draggingCS = false; });
+});
 function loadVersions() {
   fetch('/version').then(function (r) { return r.text(); })
     .then(function (t) { document.getElementById('ver').textContent = t; })
@@ -1081,7 +1980,7 @@ poll();
 )rawliteral";
 
 static void sendStatus() {
-  int32_t pos = stepper->getCurrentPosition();
+  int32_t pos = stepper ? stepper->getCurrentPosition() : 0;   // no arc stepper when ENABLE_ARC_AXIS is false
   bool cal = calibrated;
   uint32_t rmp = rampTimeMs.load();
   long countdown = 0;
@@ -1098,14 +1997,14 @@ static void sendStatus() {
     nn += snprintf(shakeNames + nn, sizeof(shakeNames) - nn, "%s\"%s\"", i ? "," : "", SHAKE_PRESET_NAMES[i]);
     np += snprintf(shakePcts + np, sizeof(shakePcts) - np, "%s%.1f", i ? "," : "", (double)(SHAKE_PRESET_DEPTH[i] * 100.0f));
   }
-  char buf[1400];
+  char buf[2600];
   int len = snprintf(buf, sizeof(buf),
            "{\"state\":\"%s\",\"purpose\":\"%s\",\"cal\":%d,\"pos\":%ld,\"travel\":%ld,\"span\":%ld,"
            "\"speed\":%lu,\"min\":%lu,\"max\":%lu,\"spd\":%.2f,\"sweep\":%.0f,"
            "\"ramp\":%.2f,\"rampMs\":%lu,\"rampMin\":%lu,\"rampMax\":%lu,\"rampStep\":%lu,"
            "\"shake\":%lu,\"shakeNames\":[%s],\"shakePct\":[%s],"
            "\"home\":\"%s\",\"far\":\"%s\",\"next\":\"%s\","
-           "\"count\":%ld,\"up\":%lu,\"fault\":\"%s\",\"notice\":\"%s\"}",
+           "\"count\":%ld,\"up\":%lu,\"fault\":\"%s\",\"notice\":\"%s\",\"arc\":%d,\"car\":%d",
            STATE_NAMES[state], PURPOSE_NAMES[purpose], cal ? 1 : 0,
            (long)(pos - homePos()), (long)travelSteps, cal ? (long)(farPos() - homePos()) : 0L,
            (unsigned long)legSpeedHz.load(), (unsigned long)LEG_SPEED_MIN_HZ,
@@ -1114,7 +2013,18 @@ static void sendStatus() {
            (unsigned long)RAMP_TIME_MIN_MS, (unsigned long)RAMP_TIME_MAX_MS, (unsigned long)RAMP_STEP_MS,
            (unsigned long)shakeLevelNow(), shakeNames, shakePcts,
            endName(TOWARD_HOME), endName(AWAY_FROM_HOME), endName(runDir),
-           countdown, millis() / 1000, (const char *)faultReason, (const char *)notice);
+           countdown, millis() / 1000, (const char *)faultReason, (const char *)notice,
+           ENABLE_ARC_AXIS ? 1 : 0, ENABLE_CARRIAGE_AXIS ? 1 : 0);
+  if (len > 0 && (size_t)len < sizeof(buf)) {
+    int more = carriageJson(buf + len, sizeof(buf) - len);   // empty when the carriage is switched off
+    if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
+  }
+  if (len > 0 && (size_t)len < sizeof(buf) - 1) {
+    buf[len++] = '}';
+    buf[len] = '\0';
+  } else {
+    len = -1;
+  }
   server.sendHeader("Cache-Control", "no-store");
   if (len < 0 || (size_t)len >= sizeof(buf)) {   // would be cut off, which is not valid JSON
     server.send(500, "text/plain", "status too long");
@@ -1129,7 +2039,7 @@ static void handleRoot()  { server.send_P(200, "text/html", PAGE); }
 // The ESP32 core and TMCStepper versions come from the libraries' own macros.
 // ElegantOTA and FastAccelStepper define no version macro: these two strings are
 // typed by hand, so update them when the installed library changes.
-constexpr char SKETCH_NUMBER[]          = "12";
+constexpr char SKETCH_NUMBER[]          = "13";
 constexpr char ELEGANTOTA_VERSION_STR[] = "4.0.0";
 constexpr char FASTACCEL_VERSION_STR[]  = "2.0.1";
 
@@ -1148,10 +2058,10 @@ static void handleVersion() {
   server.send(200, "text/plain", buf);
 }
 static void handleStart() { startRequested.store(true); sendStatus(); }
-static void handleStop()  { stopRequested.store(true);  sendStatus(); }
+static void handleStop()  { stopRequested.store(true); cStopRequested.store(true); sendStatus(); }   // both axes
 static void handleHome()  { homeRequested.store(true);  sendStatus(); }
-static void handleReset() { resetRequested.store(true); sendStatus(); }
-static void handleDisable() { disableRequested.store(true); sendStatus(); }
+static void handleReset() { resetRequested.store(true); cResetRequested.store(true); sendStatus(); }
+static void handleDisable() { disableRequested.store(true); cDisableRequested.store(true); sendStatus(); }   // both axes
 static void handleSpeed() {
   if (!server.hasArg("hz")) {
     server.send(400, "text/plain", "missing hz");
@@ -1182,6 +2092,37 @@ static void handleRamp() {
   rampTimeMs.store((uint32_t)ms);
   sendStatus();
 }
+// ---- Carriage web handlers. Every parameter is validated: a bad one is an HTTP 400. ----
+static void handleCarriageGoto() {   // /c/goto?mm=  position in mm from the IN sensor (the page converts radius to this)
+  if (!server.hasArg("mm")) {
+    server.send(400, "text/plain", "missing mm");
+    return;
+  }
+  double mm;
+  if (!carriage::parsePositionMm(server.arg("mm").c_str(), mm)) {
+    server.send(400, "text/plain", "bad mm: a number from 0 to the carriage travel limit");
+    return;
+  }
+  cMoveReq.store((int32_t)(mm * 100.0 + 0.5));
+  sendStatus();
+}
+static void handleCarriageSpeed() {   // /c/speed?mmps=  whole mm/s; applies to the NEXT move
+  if (!server.hasArg("mmps")) {
+    server.send(400, "text/plain", "missing mmps");
+    return;
+  }
+  long v;
+  if (!carriage::parseIntInRange(server.arg("mmps").c_str(), (long)CARRIAGE_SPEED_MIN, (long)CARRIAGE_SPEED_MAX, v)) {
+    server.send(400, "text/plain", "bad mmps: a whole number within the slider range");
+    return;
+  }
+  cSpeedMmps.store((uint32_t)v);
+  sendStatus();
+}
+static void handleCarriageIn()  { cMoveReq.store(C_REQ_IN);  sendStatus(); }
+static void handleCarriageMid() { cMoveReq.store(C_REQ_MID); sendStatus(); }
+static void handleCarriageOut() { cMoveReq.store(C_REQ_OUT); sendStatus(); }
+
 static void handleShake() {
   if (!server.hasArg("level")) {
     server.send(400, "text/plain", "missing level");
@@ -1215,9 +2156,11 @@ static bool isMotorSafeForOta() {
   State s = state;
   bool safeState = (s == S_IDLE || s == S_DISABLED || s == S_STOPPED ||
                     s == S_FAULT || s == S_DRIVER_FAIL);
-  if (!safeState) return false;
-  if (stepper && stepper->isRunning()) return false;
-  return true;
+  if (ENABLE_ARC_AXIS) {
+    if (!safeState) return false;
+    if (stepper && stepper->isRunning()) return false;
+  }
+  return carriageSafeForOta();   // BOTH motors must be stopped and disabled
 }
 
 // Gatekeeper for /update and /ota/*. It claims EVERY such request (the WebServer
@@ -1258,8 +2201,8 @@ public:
     }
     if (!isMotorSafeForOta()) {
       srv.send(409, "text/plain",
-               "OTA refused: motor is moving or enabled (state: " +
-               String(STATE_NAMES[state]) +
+               "OTA refused: a motor is moving or enabled (arc state: " +
+               String(STATE_NAMES[state]) + ", carriage state: " + String(CSTATE_NAMES[cState]) +
                "). Press STOP & DISABLE MOTOR on the main page first.");
       return true;
     }
@@ -1294,7 +2237,9 @@ static void onOtaStart() {
   otaActive.store(true);
   if (stepper) stepper->disableOutputs();
   digitalWrite(PIN_EN, HIGH);
-  Serial.println("OTA update started (motor disabled).");
+  if (stepper2) stepper2->disableOutputs();
+  if (ENABLE_CARRIAGE_AXIS) digitalWrite(PIN_EN2, HIGH);
+  Serial.println("OTA update started (motors disabled).");
 }
 
 static void onOtaEnd(bool success) {
@@ -1350,15 +2295,27 @@ static void startAccessPoint() {
   Serial.println(WiFi.softAPIP());   // normally 192.168.4.1
 }
 
+// '?' on the serial monitor: both axes.
+static void printStatus() {
+  if (ENABLE_ARC_AXIS) printArcStatus();
+  if (ENABLE_CARRIAGE_AXIS) printCarriageStatus();
+}
+
 // ---- Serial ----
 
 static void handleChar(char c) {
   switch (c) {
     case 'g': startRequested.store(true); break;
-    case 's': stopRequested.store(true); break;
-    case 'h': homeRequested.store(true); break;
-    case 'r': resetRequested.store(true); break;
-    case 'd': hardDisable(); break;
+    case 's': stopRequested.store(true); cStopRequested.store(true); break;   // STOP stops both axes
+    case 'h': homeRequested.store(true); break;                                // arc only
+    case 'r': resetRequested.store(true); cResetRequested.store(true); break;  // arc, then carriage
+    case 'd':
+      if (ENABLE_ARC_AXIS) hardDisable();
+      if (ENABLE_CARRIAGE_AXIS) cHardDisable();
+      break;
+    case 'i': cMoveReq.store(C_REQ_IN); break;
+    case 'm': cMoveReq.store(C_REQ_MID); break;
+    case 'o': cMoveReq.store(C_REQ_OUT); break;
     case '?': printStatus(); break;
     case '\r':
     case '\n':
@@ -1374,67 +2331,88 @@ static void handleChar(char c) {
 // ---- Arduino entry points ----
 
 void setup() {
-  // Keep the driver disabled from the very first moment.
+  // Keep the driver disabled from the very first moment. With ENABLE_ARC_AXIS false this also
+  // keeps the arc driver disabled for good: EN is the only arc pin that is configured.
   pinMode(PIN_EN, OUTPUT);
   digitalWrite(PIN_EN, HIGH);
-  pinMode(PIN_STEP, OUTPUT);
-  digitalWrite(PIN_STEP, LOW);
-  pinMode(PIN_DIR, OUTPUT);
-  digitalWrite(PIN_DIR, LOW);
+  if (ENABLE_CARRIAGE_AXIS) {
+    pinMode(PIN_EN2, OUTPUT);
+    digitalWrite(PIN_EN2, HIGH);
+    pinMode(PIN_STEP2, OUTPUT);
+    digitalWrite(PIN_STEP2, LOW);
+    pinMode(PIN_DIR2, OUTPUT);
+    digitalWrite(PIN_DIR2, LOW);
+    // Input-only pins: no internal pull-up exists, the sensor boards drive them.
+    pinMode(PIN_LIMIT_IN, INPUT);
+    pinMode(PIN_LIMIT_OUT, INPUT);
+  }
+  if (ENABLE_ARC_AXIS) {
+    pinMode(PIN_STEP, OUTPUT);
+    digitalWrite(PIN_STEP, LOW);
+    pinMode(PIN_DIR, OUTPUT);
+    digitalWrite(PIN_DIR, LOW);
 
-  // Input-only pins: no internal pull-up exists, the sensor boards drive them.
-  pinMode(PIN_LIMIT_CW, INPUT);
-  pinMode(PIN_LIMIT_CCW, INPUT);
+    // Input-only pins: no internal pull-up exists, the sensor boards drive them.
+    pinMode(PIN_LIMIT_CW, INPUT);
+    pinMode(PIN_LIMIT_CCW, INPUT);
+  }
 
   Serial.begin(115200);
   delay(500);
   Serial.println();
-  Serial.println("=== 12 boom presets (self-calibrating web boom + ramp slider + handheld feel presets) ===");
+  Serial.println("=== 13 boom radius (arc axis + carriage axis, web boom, ramp slider, handheld feel presets) ===");
 
-  bool driverOk = configureDriver();
+  bool driverOk = true;
+  if (ENABLE_ARC_AXIS) driverOk = configureDriver();
 
-  engine.init();
-  stepper = engine.stepperConnectToPin(PIN_STEP);
-  if (!stepper) {
-    Serial.println("ERROR: could not attach stepper to STEP pin. Halting.");
-    while (true) delay(1000);
+  engine.init();   // once, for both axes
+  if (!ENABLE_ARC_AXIS) {
+    Serial.println("Arc axis DISABLED in config.h (ENABLE_ARC_AXIS false): its driver is held disabled (EN HIGH).");
+  } else {
+    stepper = engine.stepperConnectToPin(PIN_STEP);
+    if (!stepper) {
+      Serial.println("ERROR: could not attach stepper to STEP pin. Halting.");
+      while (true) delay(1000);
+    }
+    // Position counts UP when moving away from home (see COUNT_UP_IS_DIR_HIGH).
+    stepper->setDirectionPin(PIN_DIR, COUNT_UP_IS_DIR_HIGH);
+    stepper->setEnablePin(PIN_EN);      // active low by default
+    stepper->setAutoEnable(false);      // we enable/disable explicitly
+    stepper->disableOutputs();
+    stepper->setCurrentPosition(0);
+
+    Serial.printf("Motor %u mA, %u microsteps, %ld steps/rev, ~%.1f steps/degree (ESTIMATE, display only)\n",
+                  MOTOR_RMS_CURRENT_MA, MICROSTEPS, (long)STEPS_PER_REV, STEPS_PER_DEGREE);
+    Serial.printf("Clockwise = DIR %s (CW_IS_DIR_HIGH). Home end: %s (%s sensor, GPIO %d), far end: %s (GPIO %d)\n",
+                  CW_IS_DIR_HIGH ? "HIGH" : "LOW", HOME_AT_CW_END ? "CW" : "CCW",
+                  homeLimit.name, homeLimit.pin, farLimit.name, farLimit.pin);
+    Serial.printf("Seek %lu Hz, run speed %lu Hz (slider %lu to %lu Hz = %.1f s to %.1f s for %.0f deg), ramp %.2f s (slider %.2f to %.2f s)\n",
+                  (unsigned long)SEEK_SPEED_HZ, (unsigned long)LEG_SPEED_DEFAULT_HZ,
+                  (unsigned long)LEG_SPEED_MIN_HZ, (unsigned long)LEG_SPEED_MAX_HZ,
+                  SWEEP_TIME_SLOWEST_S, SWEEP_TIME_FASTEST_S, SWEEP_DEG,
+                  RAMP_TIME_DEFAULT_S, RAMP_TIME_MIN_S, RAMP_TIME_MAX_S);
+    Serial.printf("Handheld feel: default %s, update every %lu ms, presets (peak +/- %% of the base speed):",
+                  SHAKE_PRESET_NAMES[SHAKE_PRESET_DEFAULT], (unsigned long)SHAKE_UPDATE_MS);
+    for (int i = 0; i < SHAKE_PRESET_COUNT; i++) {
+      Serial.printf(" %s %.0f", SHAKE_PRESET_NAMES[i], SHAKE_PRESET_DEPTH[i] * 100.0f);
+    }
+    Serial.println();
+    Serial.printf("End margin %ld steps, seek cap %ld steps, min travel %ld, rezero above %ld\n",
+                  (long)END_MARGIN_STEPS, (long)MAX_SEEK_STEPS,
+                  (long)MIN_TRAVEL_STEPS, (long)ERROR_REZERO_STEPS);
+    Serial.println("Sensors (raw state at boot):");
+    printSensorLine(homeLimit, "home");
+    printSensorLine(farLimit, "far");
   }
-  // Position counts UP when moving away from home (see COUNT_UP_IS_DIR_HIGH).
-  stepper->setDirectionPin(PIN_DIR, COUNT_UP_IS_DIR_HIGH);
-  stepper->setEnablePin(PIN_EN);      // active low by default
-  stepper->setAutoEnable(false);      // we enable/disable explicitly
-  stepper->disableOutputs();
-  stepper->setCurrentPosition(0);
-
-  Serial.printf("Motor %u mA, %u microsteps, %ld steps/rev, ~%.1f steps/degree (ESTIMATE, display only)\n",
-                MOTOR_RMS_CURRENT_MA, MICROSTEPS, (long)STEPS_PER_REV, STEPS_PER_DEGREE);
-  Serial.printf("Clockwise = DIR %s (CW_IS_DIR_HIGH). Home end: %s (%s sensor, GPIO %d), far end: %s (GPIO %d)\n",
-                CW_IS_DIR_HIGH ? "HIGH" : "LOW", HOME_AT_CW_END ? "CW" : "CCW",
-                homeLimit.name, homeLimit.pin, farLimit.name, farLimit.pin);
-  Serial.printf("Seek %lu Hz, run speed %lu Hz (slider %lu to %lu Hz = %.1f s to %.1f s for %.0f deg), ramp %.2f s (slider %.2f to %.2f s)\n",
-                (unsigned long)SEEK_SPEED_HZ, (unsigned long)LEG_SPEED_DEFAULT_HZ,
-                (unsigned long)LEG_SPEED_MIN_HZ, (unsigned long)LEG_SPEED_MAX_HZ,
-                SWEEP_TIME_SLOWEST_S, SWEEP_TIME_FASTEST_S, SWEEP_DEG,
-                RAMP_TIME_DEFAULT_S, RAMP_TIME_MIN_S, RAMP_TIME_MAX_S);
-  Serial.printf("Handheld feel: default %s, update every %lu ms, presets (peak +/- %% of the base speed):",
-                SHAKE_PRESET_NAMES[SHAKE_PRESET_DEFAULT], (unsigned long)SHAKE_UPDATE_MS);
-  for (int i = 0; i < SHAKE_PRESET_COUNT; i++) {
-    Serial.printf(" %s %.0f", SHAKE_PRESET_NAMES[i], SHAKE_PRESET_DEPTH[i] * 100.0f);
-  }
-  Serial.println();
-  Serial.printf("End margin %ld steps, seek cap %ld steps, min travel %ld, rezero above %ld\n",
-                (long)END_MARGIN_STEPS, (long)MAX_SEEK_STEPS,
-                (long)MIN_TRAVEL_STEPS, (long)ERROR_REZERO_STEPS);
-  Serial.println("Sensors (raw state at boot):");
-  printSensorLine(homeLimit, "home");
-  printSensorLine(farLimit, "far");
   printHelp();
 
-  if (!driverOk) {
+  if (ENABLE_ARC_AXIS && !driverOk) {
     state = S_DRIVER_FAIL;
     Serial.println();
     Serial.println("Driver read-back FAILED: the motor will NOT be enabled. Fix the driver and reset.");
   }
+
+  if (ENABLE_CARRIAGE_AXIS) carriageSetup();
 
   // WiFi last, so the motor hardware is already safe while it connects.
   Serial.println();
@@ -1460,6 +2438,13 @@ void setup() {
   server.on("/speed", handleSpeed);
   server.on("/ramp", handleRamp);
   server.on("/shake", handleShake);
+  if (ENABLE_CARRIAGE_AXIS) {
+    server.on("/c/goto", handleCarriageGoto);
+    server.on("/c/speed", handleCarriageSpeed);
+    server.on("/c/in", handleCarriageIn);
+    server.on("/c/mid", handleCarriageMid);
+    server.on("/c/out", handleCarriageOut);
+  }
   if (otaCredentialsValid()) {
     // The guard must be added BEFORE ElegantOTA.begin(): it forwards to the
     // handlers registered after it.
@@ -1477,7 +2462,7 @@ void setup() {
   server.begin();
   xTaskCreatePinnedToCore(webTask, "web", 12288, nullptr, 1, nullptr, 0);
 
-  if (state != S_DRIVER_FAIL) {
+  if (ENABLE_ARC_AXIS && state != S_DRIVER_FAIL) {
     Serial.println();
     if (AUTO_CALIBRATE_ON_BOOT) {
       bootWaitStartMs = millis();
@@ -1492,12 +2477,8 @@ void setup() {
   }
 }
 
-void loop() {
-  while (Serial.available()) handleChar((char)Serial.read());
-
-  updateLimit(cwLimit);
-  updateLimit(ccwLimit);
-
+// The arc axis' part of loop(): sketch 12's loop() body, unchanged.
+static void arcLoop() {
   switch (state) {
     case S_DRIVER_FAIL:
     case S_STOPPED:
@@ -1546,4 +2527,21 @@ void loop() {
     default:   // S_IDLE, S_READY, S_HALTED: nothing moves
       break;
   }
+}
+
+void loop() {
+  while (Serial.available()) handleChar((char)Serial.read());
+
+  // The limit sensors of BOTH axes are read on every pass, and nothing below blocks.
+  if (ENABLE_ARC_AXIS) {
+    updateLimit(cwLimit);
+    updateLimit(ccwLimit);
+  }
+  if (ENABLE_CARRIAGE_AXIS) {
+    updateLimit(inLimit);
+    updateLimit(outLimit);
+  }
+
+  if (ENABLE_ARC_AXIS) arcLoop();
+  if (ENABLE_CARRIAGE_AXIS) carriageLoop();
 }
