@@ -64,7 +64,7 @@ Figures marked as estimates, and anything not confirmed, still need checking on 
 
 ![Complete wiring diagram](docs/camera_boom_wiring.svg)
 
-The diagram shows the Adafruit TMC2209 driver. Solid lines are built; the fuse and e-stop are drawn dashed because they are planned. The 12 V brick's label, the Adafruit board's pin order and the TX resistor value are not confirmed, so go by the silkscreen on each module.
+Solid lines are built; the fuse and e-stop are drawn dashed because they are planned. The 12 V brick's label, the Adafruit board's pin order and the TX resistor value are not confirmed, so go by the silkscreen on each module.
 
 ## Sketches
 
