@@ -9,7 +9,80 @@
 #include <math.h>
 #include "config.h"
 
+// Carriage states. Defined here (not in the sketch) so tools/carriage_sim can test the state rules
+// below. The carriage motor is switched on only for calibration and moves: it is DISABLED (EN2 HIGH)
+// in C_DRIVER_FAIL, C_IDLE, C_PARKED, C_STOPPED and C_FAULT.
+enum CState {
+  C_DRIVER_FAIL,   // no driver answered (or read-back failed): motor disabled. Calibrate radius re-scans
+  C_IDLE,          // the radius axis is off: not calibrated, motor disabled (the state after boot)
+  C_ENABLING,      // driver just enabled: waiting CARRIAGE_ENABLE_SETTLE_MS before the first step
+  C_CAL_OUT,       // calibration, slow: towards the OUT sensor
+  C_CAL_MEASURE,   // calibration, slow: OUT sensor to IN sensor
+  C_MOVING,        // a move to a target inside the working range (see cPurpose)
+  C_STOPPING,      // forceStop issued at a sensor, waiting for the step queue to drain
+  C_HALTING,       // user STOP: decelerating
+  C_HOLDING,       // calibrated, at rest, motor enabled for CARRIAGE_HOLD_AFTER_MOVE_MS, then parks
+  C_PARKED,        // calibrated, at rest, motor DISABLED, step position kept
+  C_STOPPED,       // hard stop from serial 'd', disabled, terminal until board reset
+  C_FAULT          // carriage fault, motor disabled. Calibrate radius clears it
+};
+
 namespace carriage {
+
+// ---- State rules (pure, host-tested) ----
+// The firmware has the carriage driver enabled in exactly these states.
+inline bool motorOnState(CState s) {
+  return s == C_ENABLING || s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING ||
+         s == C_STOPPING || s == C_HALTING || s == C_HOLDING;
+}
+// The carriage sensors are evaluated (trips, wrong limit, both blocked) only while the motor is
+// driving the carriage. In every other state they may be unwired and float, so they are ignored.
+inline bool sensorsWatched(CState s) {
+  return s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING || s == C_STOPPING || s == C_HALTING;
+}
+// Busy: about to step, calibrating, moving or stopping. Blocks arc moves, arc RESET and carriage commands.
+inline bool busy(CState s) { return s == C_ENABLING || sensorsWatched(s); }
+// OTA needs the carriage motor stopped and disabled (C_HOLDING is still enabled, so it does not count).
+inline bool otaSafe(CState s) {
+  return s == C_IDLE || s == C_PARKED || s == C_STOPPED || s == C_FAULT || s == C_DRIVER_FAIL;
+}
+
+// "Calibrate radius". arcBusy = the arc is calibrating, moving, stopping or counting down to its boot
+// calibration; arcOff = the arc is DISABLED (STOP & DISABLE), FAULTED, hard-stopped or its driver failed.
+enum class CalAnswer { Start, RescanThenStart, RefuseBusy, RefuseArcBusy, RefuseArcOff, RefuseStopped };
+inline CalAnswer calibrateAnswer(CState s, bool arcBusy, bool arcOff) {
+  if (s == C_STOPPED) return CalAnswer::RefuseStopped;
+  if (arcOff) return CalAnswer::RefuseArcOff;
+  if (busy(s)) return CalAnswer::RefuseBusy;
+  if (arcBusy) return CalAnswer::RefuseArcBusy;   // calibration is always sequential, whatever CONCURRENT_AXES_ALLOWED
+  if (s == C_DRIVER_FAIL) return CalAnswer::RescanThenStart;
+  return CalAnswer::Start;   // C_IDLE, C_PARKED, C_HOLDING, C_FAULT
+}
+
+// GO / IN / MID / OUT.
+enum class MoveAnswer { EnableThenMove, MoveNow, RefuseOff, RefuseBusy, RefuseArcBusy, RefuseArcOff };
+inline MoveAnswer moveAnswer(CState s, bool calibrated, bool arcBusy, bool arcOff, bool concurrentAllowed) {
+  if (arcOff) return MoveAnswer::RefuseArcOff;
+  if (busy(s)) return MoveAnswer::RefuseBusy;
+  if (!calibrated || (s != C_PARKED && s != C_HOLDING)) return MoveAnswer::RefuseOff;
+  if (!concurrentAllowed && arcBusy) return MoveAnswer::RefuseArcBusy;
+  return s == C_PARKED ? MoveAnswer::EnableThenMove : MoveAnswer::MoveNow;   // HOLDING: still enabled
+}
+
+// RESET (arc recalibration): refused while the carriage is busy; otherwise the carriage goes back to
+// C_IDLE (uncalibrated, disabled), which also clears a carriage fault. No driver / hard stop stay as they are.
+inline bool resetRefused(CState s) { return busy(s); }
+inline CState stateAfterReset(CState s) {
+  if (s == C_DRIVER_FAIL || s == C_STOPPED) return s;
+  return C_IDLE;
+}
+
+// The carriage came to rest after a user STOP: STOP & DISABLE queued -> IDLE; calibrated -> hold, then
+// park; a STOP during calibration (not yet calibrated) -> IDLE.
+inline CState stateAfterHalt(bool disableQueued, bool calibrated) {
+  if (disableQueued || !calibrated) return C_IDLE;
+  return C_HOLDING;
+}
 
 // ---- Checks on the config.h values (compile-time) ----
 constexpr int32_t kStepsPerRev = (int32_t)CARRIAGE_FULL_STEPS_REV * CARRIAGE_MICROSTEPS;
@@ -34,6 +107,9 @@ static_assert(CARRIAGE_LEAVE_MAX_MM > 0.0f && CARRIAGE_LEAVE_MAX_MM < CARRIAGE_M
               "CARRIAGE_LEAVE_MAX_MM must be positive and shorter than the minimum travel");
 static_assert(CARRIAGE_RMS_CURRENT_MA >= 100 && CARRIAGE_RMS_CURRENT_MA <= 2000, "CARRIAGE_RMS_CURRENT_MA out of range");
 static_assert(CARRIAGE_UART_ADDR_MAX <= 3, "a TMC2209 has 4 UART addresses (0 to 3)");
+static_assert(CARRIAGE_HOLD_AFTER_MOVE_MS <= 10000, "CARRIAGE_HOLD_AFTER_MOVE_MS looks wrong (more than 10 s)");
+static_assert(CARRIAGE_ENABLE_SETTLE_MS >= 1 && CARRIAGE_ENABLE_SETTLE_MS <= 1000,
+              "CARRIAGE_ENABLE_SETTLE_MS must be 1 to 1000 ms");
 
 // ---- Conversions ----
 inline int32_t mmToSteps(float mm) {

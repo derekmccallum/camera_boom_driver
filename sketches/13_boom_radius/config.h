@@ -87,6 +87,7 @@ constexpr bool HOME_AT_CW_END = true;
 constexpr int32_t END_MARGIN_STEPS = 100;
 
 // ---- Start-up ----
+// ARC AXIS ONLY: the carriage never calibrates at boot (see "Carriage start-up and parking").
 // Seek both ends automatically after boot (after WiFi has connected) and wait
 // BOOT_CALIBRATE_DELAY_MS first, so you can press STOP on the page or send 's' to
 // cancel. THE BOOM MOVES BY ITSELF WHEN THIS IS true. If false, nothing moves
@@ -308,6 +309,17 @@ constexpr uint32_t CARRIAGE_SPEED_DEFAULT = 30;
 // Acceleration = speed / ramp time. Speed and acceleration are set when a move starts and never
 // changed during it (changing the acceleration mid-move can overshoot in FastAccelStepper).
 constexpr float CARRIAGE_RAMP_TIME_S = 0.5f;
+
+// ---- Carriage start-up and parking ----
+// The radius axis is used rarely, so it stays OFF until asked for: it does not calibrate at boot,
+// its motor stays disabled until "Calibrate radius" (page) or 'c' (serial), and it is disabled
+// again after every move ("parked": still calibrated, step position kept).
+// Time the motor keeps holding after a move (or a STOP) before it is disabled. FIRST GUESS: long
+// enough for the carriage to settle at rest.
+constexpr uint32_t CARRIAGE_HOLD_AFTER_MOVE_MS = 300;
+// Time from enabling the driver (EN2 LOW) to the first step pulse. FIRST GUESS: the TMC2209 needs
+// a moment to switch its power stage on; no step pulse is ever sent while EN2 is HIGH.
+constexpr uint32_t CARRIAGE_ENABLE_SETTLE_MS = 20;
 
 // ---- Carriage working area and safety limits ----
 // The working range is the measured sensor-to-sensor travel minus this margin at EACH end, so

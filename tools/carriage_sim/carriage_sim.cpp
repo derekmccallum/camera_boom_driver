@@ -105,6 +105,51 @@ int main() {
   CHECK(!parsePositionMm("-0.5", d));
   CHECK(!parsePositionMm("abc", d));
 
+  // ---- State rules ----
+  const CState ALL[] = { C_DRIVER_FAIL, C_IDLE, C_ENABLING, C_CAL_OUT, C_CAL_MEASURE, C_MOVING,
+                         C_STOPPING, C_HALTING, C_HOLDING, C_PARKED, C_STOPPED, C_FAULT };
+  for (CState s : ALL) {
+    // Motor off in exactly the off states; sensors watched only while the motor drives the carriage.
+    bool off = s == C_DRIVER_FAIL || s == C_IDLE || s == C_PARKED || s == C_STOPPED || s == C_FAULT;
+    CHECK(motorOnState(s) == !off);
+    CHECK(otaSafe(s) == off);
+    if (sensorsWatched(s)) CHECK(motorOnState(s) && busy(s));
+    if (off) CHECK(!sensorsWatched(s) && !busy(s));
+    CHECK(!(s == C_ENABLING || s == C_HOLDING) || !sensorsWatched(s));   // no step pulses yet / at rest
+    // RESET: refused while busy; otherwise uncalibrated IDLE, except no driver and the hard stop.
+    CHECK(resetRefused(s) == busy(s));
+    CState r = stateAfterReset(s);
+    CHECK(r == ((s == C_DRIVER_FAIL || s == C_STOPPED) ? s : C_IDLE));
+    CHECK(!motorOnState(r));
+    // Anything with the arc off is refused; nothing ever moves from the hard stop.
+    CHECK(calibrateAnswer(s, false, true) == (s == C_STOPPED ? CalAnswer::RefuseStopped : CalAnswer::RefuseArcOff));
+    CHECK(moveAnswer(s, true, false, true, false) == MoveAnswer::RefuseArcOff);
+    // Calibration with the arc idle.
+    CalAnswer c = calibrateAnswer(s, false, false);
+    if (s == C_IDLE || s == C_PARKED || s == C_HOLDING || s == C_FAULT) CHECK(c == CalAnswer::Start);
+    else if (s == C_DRIVER_FAIL) CHECK(c == CalAnswer::RescanThenStart);
+    else if (s == C_STOPPED) CHECK(c == CalAnswer::RefuseStopped);
+    else CHECK(c == CalAnswer::RefuseBusy);
+    // Calibration is sequential: refused while the arc is busy, even with concurrent axes allowed.
+    if (c == CalAnswer::Start || c == CalAnswer::RescanThenStart) CHECK(calibrateAnswer(s, true, false) == CalAnswer::RefuseArcBusy);
+    // Moves: only from PARKED (enable, settle, move) or HOLDING (already enabled), and only when calibrated.
+    for (int cal = 0; cal <= 1; cal++) {
+      MoveAnswer m = moveAnswer(s, cal != 0, false, false, false);
+      if (busy(s)) CHECK(m == MoveAnswer::RefuseBusy);
+      else if (!cal || (s != C_PARKED && s != C_HOLDING)) CHECK(m == MoveAnswer::RefuseOff);
+      else CHECK(m == (s == C_PARKED ? MoveAnswer::EnableThenMove : MoveAnswer::MoveNow));
+      if (cal && (s == C_PARKED || s == C_HOLDING)) {
+        CHECK(moveAnswer(s, true, true, false, false) == MoveAnswer::RefuseArcBusy);
+        CHECK(moveAnswer(s, true, true, false, true) != MoveAnswer::RefuseArcBusy);
+      }
+    }
+  }
+  // After a user STOP comes to rest.
+  CHECK(stateAfterHalt(false, true) == C_HOLDING);
+  CHECK(stateAfterHalt(false, false) == C_IDLE);
+  CHECK(stateAfterHalt(true, true) == C_IDLE);
+  CHECK(stateAfterHalt(true, false) == C_IDLE);
+
   std::printf("carriage_sim: %d checks, %d failed\n", g_run, g_fail);
   if (g_fail == 0) std::printf("ALL CHECKS PASSED\n");
   return g_fail == 0 ? 0 : 1;
