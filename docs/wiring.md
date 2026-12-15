@@ -167,7 +167,7 @@ Wiring notes:
 
 Sketch 13 adds a carriage (gantry) that slides along the boom arm on a GT2 belt; the drop arm and camera hang from it, so moving it changes the camera's distance (radius) from the pole. Everything in this section is a PLAN: the pins were chosen from the free ones, no wire is connected, and the motor, driver and sensors are not verified.
 
-Mechanics (from the user, 2026-12-14): NEMA 17 pancake motor (assumed 17HS4023-style, about 0.7 to 1.0 A rated; the exact model and current are NOT verified) with a 20-tooth GT2 pulley. Both belt ends are fixed to the gantry; the belt runs along the boom around idlers at the far ends and the motor drives it from one end, so the gantry moves as far as the belt. 20 teeth x 2 mm = 40 mm per motor revolution, so 80 steps/mm at 16 microsteps (CALCULATED, to be calibrated). Travel is no more than 250 mm, set by two optical sensors. The load is light (a phone or DJI Pocket 3 on a drop arm, about 1 kg, a guess).
+Mechanics (from the user, 2026-12-14): Usongshine 17HS4023 NEMA 17 pancake motor (model read from its label, user 2026-12-15) with a 20-tooth GT2 pulley. Seller listings give 1.8 degrees, 0.7 A per phase, 4.0 ohm, 3.2 mH, 13 to 14 N.cm holding torque, 42 x 42 x 23 mm, 5 x 21 mm D shaft and about 130 to 140 g; one Usongshine listing also says 1.0 A and 3.5 ohm, so treat 0.7 A as the rating. None of these is measured. Both belt ends are fixed to the gantry; the belt runs along the boom around idlers at the far ends and the motor drives it from one end, so the gantry moves as far as the belt. 20 teeth x 2 mm = 40 mm per motor revolution, so 80 steps/mm at 16 microsteps (CALCULATED, to be calibrated). Travel is no more than 250 mm, set by two optical sensors. The load is light (a phone or DJI Pocket 3 on a drop arm, about 1 kg, a guess).
 
 | Signal | ESP32 GPIO | Connect to |
 |---|---|---|
@@ -181,7 +181,7 @@ Mechanics (from the user, 2026-12-14): NEMA 17 pancake motor (assumed 17HS4023-s
 
 Pins already used by the arc axis and not available: 25, 26, 27, 16, 17, 34, 35 and the LED on 2.
 
-Second driver: another Adafruit TMC2209 breakout (ADA6121), ASSUMED to be the same board as the first. The sketch uses `CARRIAGE_R_SENSE` = 0.05 ohm; check the "50" marking on this board's sense resistors. Start at `CARRIAGE_RMS_CURRENT_MA` = 500 (a first guess for the light load); do not exceed 700 without checking the motor's label. Motor coil pairing as for the arc motor: both wires of one motor coil go to the same driver coil (1A/1B and 2A/2B); measure the coils to find the pairs.
+Second driver: another Adafruit TMC2209 breakout (ADA6121), ASSUMED to be the same board as the first. The sketch uses `CARRIAGE_R_SENSE` = 0.05 ohm; check the "50" marking on this board's sense resistors. Start at `CARRIAGE_RMS_CURRENT_MA` = 500 (a first guess for the light load); do not exceed 700 (the motor's 0.7 A rating). Motor coil pairing as for the arc motor: both wires of one motor coil go to the same driver coil (1A/1B and 2A/2B). Usongshine lists black/green as one coil and red/blue as the other (A+ black, A- green, B+ red, B- blue), which differs from the arc motor's harness (red/green and blue/black), and the cable is detachable, so measure about 3.5 to 4 ohm across each pair before wiring.
 
 Sensors (same BIQU TCST2103 boards as the arc axis), wired by the PCB labels:
 

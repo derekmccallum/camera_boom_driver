@@ -263,11 +263,12 @@ constexpr int PIN_LIMIT_OUT = 39;   // the sensor farthest from the pole
 // ASSUMED 0.05 ohm. CHECK the "50" marking on this board's sense resistors.
 constexpr float CARRIAGE_R_SENSE = 0.05f;
 // First guess for a light load (about 1 kg, a guess). With 0.05 ohm the current steps are about 57 mA.
-// Do NOT raise this above 700 without checking the motor's label (assumed 17HS4023-style pancake,
-// 0.7 to 1.0 A rated: the model and its rating are NOT verified).
+// Motor: Usongshine 17HS4023 NEMA 17 pancake (model read from its label, user 2026-12-15). Listings give
+// 0.7 A per phase, 4.0 ohm, 3.2 mH, 13 to 14 N.cm holding; one Usongshine listing also says 1.0 A, 3.5 ohm.
+// Do NOT raise this above 700 (the lower, 0.7 A rating) without watching the motor's temperature.
 constexpr uint16_t CARRIAGE_RMS_CURRENT_MA = 500;
 constexpr uint16_t CARRIAGE_MICROSTEPS = 16;
-constexpr uint16_t CARRIAGE_FULL_STEPS_REV = 200;    // 1.8 degree motor (assumed)
+constexpr uint16_t CARRIAGE_FULL_STEPS_REV = 200;    // 1.8 degree motor (17HS4023 listings)
 // The driver's UART address is set by its MS1/MS2 pins, which are not recorded: the sketch scans
 // 0 to 3 at boot and uses the first that answers with this chip version.
 constexpr uint8_t CARRIAGE_UART_ADDR_MAX = 3;

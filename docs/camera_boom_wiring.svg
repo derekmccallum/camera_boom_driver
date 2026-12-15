@@ -349,7 +349,7 @@
 <polyline points="1175,708 1185,708 1185,738 1175,738" fill="none" stroke="#666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="1235" y="727" font-size="11" text-anchor="end" font-weight="normal" fill="#555" font-family="Helvetica, Arial, sans-serif">coil 2</text>
 
-<text x="1152" y="790" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#555" font-family="Helvetica, Arial, sans-serif">Assumed 17HS4023-style (~0.7–1.0 A)</text>
+<text x="1152" y="790" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#555" font-family="Helvetica, Arial, sans-serif">Usongshine 17HS4023 (0.7 A, 4 Ω)</text>
 <text x="1152" y="804" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#555" font-family="Helvetica, Arial, sans-serif">1.8°, 20T GT2 (80 steps/mm calc.)</text>
 <text x="1152" y="818" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#555" font-family="Helvetica, Arial, sans-serif">Measure coils (wire colours vary)</text>
 
