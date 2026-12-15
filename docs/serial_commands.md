@@ -13,7 +13,7 @@ Power the 12 V first, then start or reset the ESP32: the sketches configure the 
 | 07 | `g`, `s`, `d`, `?` |
 | 08 | `g`, `s`, `h`, `r`, `d`, `?` |
 | 09 | `g`, `s`, `h`, `r`, `d`, `?` |
-| 13 | `g`, `s`, `h`, `r`, `d`, `?` as in sketch 12, plus `i` / `m` / `o` (carriage to IN / middle / OUT). `s` (STOP) and `d` (hard disable) act on BOTH axes, `r` (RESET) recalibrates the arc and then the carriage, `h` (HOME) is arc only, `?` prints both axes (including the carriage sensors' raw levels, for checking their polarity). |
+| 13 | `g`, `s`, `h`, `r`, `d`, `?` as in sketch 12, plus `c` (Calibrate radius: switch the carriage on and seek both its sensors; also clears a carriage fault and re-scans a driver that did not answer) and `i` / `m` / `o` (carriage to IN / middle / OUT, refused until the carriage is calibrated). `s` (STOP) and `d` (hard disable) act on BOTH axes, `r` (RESET) recalibrates the arc only and switches the carriage off (uncalibrated), `h` (HOME) is arc only, `?` prints both axes (including whether the carriage motor is enabled and the carriage sensors' raw levels, for checking their polarity; the sensors are ignored while the carriage motor is off). |
 
 ## Sketch 05: first motor move (unloaded)
 
