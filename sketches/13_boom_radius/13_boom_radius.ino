@@ -28,6 +28,11 @@
 //     reset. Web STOP needs WiFi: it is NOT an emergency stop.
 //   - CONCURRENT_AXES_ALLOWED (config.h, false): while one axis moves, commands for the other are refused.
 //     Carriage calibration is always sequential (refused while the arc is busy).
+//   - DIAG fault inputs (section "DIAG fault inputs"): arc driver DIAG on GPIO 32, carriage driver DIAG
+//     on GPIO 33, each ignored until ARC_DIAG_WIRED / CARRIAGE_DIAG_WIRED is set true in config.h. While
+//     a driver is enabled, a DIAG HIGH for DIAG_CONFIRM_US stops that axis at once: arc = an arc fault
+//     (both motors off until board reset), carriage = a carriage-only fault. The driver's GSTAT /
+//     DRV_STATUS flags are then reported. DIAG is NOT an e-stop. UNTESTED on hardware, nothing wired.
 //
 // Everything below this block up to "Behaviour" is sketch 12's description, still true for the arc.
 //
@@ -115,6 +120,7 @@
 #include "config.h"
 #include "shake.h"
 #include "carriage.h"
+#include "diag.h"
 #include "secrets.h"
 
 // OTA web update credentials (/update) live in secrets.h (gitignored; placeholders
@@ -218,6 +224,10 @@ std::atomic<uint32_t> legSpeedHz(LEG_SPEED_DEFAULT_HZ);
 std::atomic<uint32_t> rampTimeMs(RAMP_TIME_DEFAULT_MS);
 std::atomic<uint32_t> shakeLevel(SHAKE_PRESET_DEFAULT);   // handheld feel preset, 0..SHAKE_PRESET_COUNT-1
 std::atomic<bool> otaActive(false);
+// The arc driver is enabled (EN LOW), and when that last began (for DIAG_ARM_MS). Set only in
+// startCalibration(), cleared in haltAndDisable() and onOtaStart().
+volatile bool arcMotorEnabled = false;
+volatile uint32_t arcEnabledAtMs = 0;
 
 // Carriage state shared with the web task (written by one side, read by the other).
 volatile CState cState = C_IDLE;
@@ -225,6 +235,7 @@ volatile CPurpose cPurpose = CP_NONE;
 volatile bool cCalibrated = false;
 volatile int32_t cTravelSteps = 0;       // measured IN sensor to OUT sensor
 volatile bool cMotorEnabled = false;     // the carriage driver is enabled (EN2 LOW). Set only by cMotorOn()/cHaltAndDisable()
+volatile uint32_t cEnabledAtMs = 0;      // when EN2 last went LOW (for DIAG_ARM_MS)
 volatile int cDriverAddr = -1;           // UART address the carriage driver answered on (-1 = none)
 const char *volatile cFaultReason = "";  // always points at a string literal
 const char *volatile cNotice = "";       // ditto; shown on the page, no quotes in it
@@ -265,6 +276,8 @@ static const char ARC_NOTICE_START_REFUSED[] = "START refused: the carriage is m
 // Carriage hooks used by the arc code below (defined in the carriage section).
 static bool carriageMoving();       // the carriage is calibrating, moving, stopping or decelerating
 static bool carriageBlocksArc();    // the arc must not start a RUN or HOME move now
+// DIAG hook used by the carriage code (defined in the DIAG section, after the carriage section).
+static bool cDiagAllowsCalibrate(); // false (and the refusal shown) while a carriage DIAG fault is still reported
 
 static Dir opposite(Dir d) { return d == TOWARD_HOME ? AWAY_FROM_HOME : TOWARD_HOME; }
 static Limit &limitFor(Dir d) { return d == TOWARD_HOME ? homeLimit : farLimit; }
@@ -440,6 +453,7 @@ static void haltAndDisable() {
   stepper->forceStop();
   stepper->disableOutputs();
   digitalWrite(PIN_EN, HIGH);      // belt and braces: EN HIGH = driver off
+  arcMotorEnabled = false;         // DIAG is no longer watched (EN HIGH clears it)
 }
 
 // Fault: stop, disable, print the reason, stay stopped until reset.
@@ -573,7 +587,9 @@ static void startCalibration() {
   travelSteps = 0;
   notice = "";
   afterHalt = AH_NONE;
+  if (!arcMotorEnabled) arcEnabledAtMs = millis();   // DIAG is ignored for DIAG_ARM_MS from here
   stepper->enableOutputs();
+  arcMotorEnabled = true;
   stepper->setCurrentPosition(0);
   Serial.println();
   Serial.println("CALIBRATE: Motor ENABLED. Seeking both sensors to find the working area.");
@@ -1071,6 +1087,7 @@ static bool configureCarriageDriver() {
 // ---- Motor control ----
 
 static void cMotorOn() {
+  if (!cMotorEnabled) cEnabledAtMs = millis();   // DIAG is ignored for DIAG_ARM_MS from here
   stepper2->enableOutputs();       // EN2 LOW
   cMotorEnabled = true;
 }
@@ -1507,6 +1524,7 @@ static void cDoCalibrate() {
     case carriage::CalAnswer::Start:
       break;
   }
+  if (!cDiagAllowsCalibrate()) return;   // after a carriage DIAG fault: refused while the driver still reports it
   cFaultReason = "";
   cNotice = "";
   cCalibrated = false;
@@ -1727,6 +1745,188 @@ static void carriageSetup() {
   Serial.println("Radius axis OFF (motor disabled, not calibrated). Press Calibrate radius on the page (or send 'c') to use it.");
 }
 
+// ======================= DIAG fault inputs (both drivers) =======================
+// Each TMC2209's DIAG output on its own GPIO (PIN_DIAG_ARC 32, PIN_DIAG_CARRIAGE 33), as on the
+// Can-Roller. A driver that raises DIAG has already cut its outputs, so that axis stops at once
+// (forceStop, no ramp) and its position is no longer trusted. diagLoop() reads both pins on every
+// loop() pass. A pin is WATCHED only while its *_DIAG_WIRED flag is true, its axis is compiled in,
+// that driver is enabled (EN LOW) for at least DIAG_ARM_MS and no OTA runs: during calibration, moves,
+// stopping AND holding at rest. Never while that driver is disabled (EN HIGH clears DIAG; the carriage
+// is parked disabled most of the time). A HIGH lasting DIAG_CONFIRM_US is a fault:
+//   arc      -> the normal arc fault path: both motors disabled, arc calibration lost, latched until reset
+//   carriage -> a carriage-only fault (C_FAULT); the arc keeps working and keeps its calibration
+// Then GSTAT and DRV_STATUS are read once over UART (after disabling) and the flags reported.
+// The timing rules are in diag.h (host-tested in tools/carriage_sim).
+// DIAG is NOT an e-stop and does not detect a missing motor, a broken motor wire or the 12 V being cut.
+
+diag::Monitor arcDiag, carDiag;                 // loop() only
+volatile bool diagSeenHigh[2] = { false, false };   // bench latch: [0] = GPIO 32 (arc), [1] = GPIO 33 (carriage)
+volatile bool arcDiagFaulted = false;           // latched until board reset, like every arc fault
+volatile bool cDiagFaulted = false;             // cleared when Calibrate radius finds no fault flag
+bool cDiagReadPending = false;                  // the carriage flags are read once the arc is not moving
+// Decoded flags (JSON-safe text). Written by loop() only, then the Ready flag is set; read by the web task.
+// The last byte is never written, so the text is always terminated.
+char arcDiagFlags[200] = "";
+char cDiagFlags[200] = "";
+std::atomic<bool> arcDiagFlagsReady(false);
+std::atomic<bool> cDiagFlagsReady(false);
+
+static const char ARC_DIAG_REASON[] = "arc driver DIAG: driver error (overtemperature or short)";
+static const char CAR_DIAG_REASON[] = "carriage driver DIAG: driver error (overtemperature or short)";
+static const char C_NOTICE_DIAG_STILL[] = "carriage driver still reports a fault: let it cool / check the motor wiring";
+static const char C_NOTICE_DIAG_UNREAD[] = "Calibrate radius refused: after its DIAG fault the carriage driver status could not be read over UART. Check the 12 V and the UART wiring, then try again.";
+
+// Read IOIN (link check: chip version 0x20 or 0x21), GSTAT and DRV_STATUS. False if any read failed.
+// Blocking UART reads (a few ms, up to about 15 ms per register with no reply): only called with
+// the motors that matter at rest. TMC2209Stepper derives from TMC2208Stepper (same registers).
+static bool readDriverFlags(TMC2208Stepper &d, uint8_t &gstat, uint32_t &drv) {
+  uint32_t ioin = d.IOIN();
+  if (d.CRCerror || ioin == 0 || ioin == 0xFFFFFFFF) return false;
+  uint8_t version = (ioin >> 24) & 0xFF;
+  if (version != 0x20 && version != 0x21) return false;
+  gstat = d.GSTAT();
+  if (d.CRCerror) return false;
+  drv = d.DRV_STATUS();
+  if (d.CRCerror) return false;
+  return true;
+}
+
+static void printDiagFlagNote() {
+  Serial.println("  Note: the TMC2209 datasheet says the short flags (s2g*, s2vs*) clear when the driver is disabled, and the");
+  Serial.println("  flags here are read AFTER disabling: drv_err with no ot and no short flag may still mean a short (unverified).");
+}
+
+// Arc DIAG confirmed. The arc fault path disables both motors; the carriage is stopped here too
+// (before the slow UART read) instead of on the carriageLoop() pass that follows.
+static void arcDiagFault() {
+  arcDiagFaulted = true;
+  fault(ARC_DIAG_REASON);
+  if (ENABLE_CARRIAGE_AXIS && !cDead()) {
+    cFault("the arc axis faulted (or its driver failed): both motors are disabled. Reset the board");
+  }
+  uint8_t g = 0;
+  uint32_t d = 0;
+  bool ok = readDriverFlags(driver, g, d);
+  diag::describe(ok, g, d, arcDiagFlags, sizeof(arcDiagFlags) - 1);
+  arcDiagFlagsReady.store(true);
+  Serial.printf("Arc driver flags (read after disabling): %s\n", arcDiagFlags);
+  printDiagFlagNote();
+}
+
+// Carriage DIAG confirmed: a carriage-only fault. The flags are read by serviceCarriageDiagRead().
+static void carriageDiagFault() {
+  cDiagFaulted = true;
+  cDiagFlagsReady.store(false);
+  cFault(CAR_DIAG_REASON);
+  cDiagReadPending = true;
+}
+
+// The carriage flags are read on the first loop() pass on which the arc is not moving, so the arc's
+// sensor checks are never delayed by the UART read during an arc move (CONCURRENT_AXES_ALLOWED).
+static void serviceCarriageDiagRead() {
+  if (!cDiagReadPending || arcMoving()) return;
+  cDiagReadPending = false;
+  uint8_t g = 0;
+  uint32_t d = 0;
+  bool ok = driver2 && readDriverFlags(*driver2, g, d);
+  diag::describe(ok, g, d, cDiagFlags, sizeof(cDiagFlags) - 1);
+  cDiagFlagsReady.store(true);
+  Serial.printf("Carriage driver flags (read after disabling): %s\n", cDiagFlags);
+  printDiagFlagNote();
+}
+
+// Calibrate radius after a carriage DIAG fault: refuse while DRV_STATUS still reports overtemperature
+// or a short (or cannot be read). Without a DIAG fault this does nothing and returns true.
+static bool cDiagAllowsCalibrate() {
+  if (!cDiagFaulted) return true;
+  uint8_t g = 0;
+  uint32_t d = 0;
+  bool ok = driver2 && readDriverFlags(*driver2, g, d);
+  cDiagReadPending = false;
+  cDiagFlagsReady.store(false);
+  diag::describe(ok, g, d, cDiagFlags, sizeof(cDiagFlags) - 1);
+  cDiagFlagsReady.store(true);
+  Serial.printf("Carriage driver flags now: %s\n", cDiagFlags);
+  if (!ok) {
+    cRefuse(C_NOTICE_DIAG_UNREAD);
+    return false;
+  }
+  if (diag::stillFaulted(d)) {
+    cRefuse(C_NOTICE_DIAG_STILL);
+    return false;
+  }
+  cDiagFaulted = false;
+  Serial.println("Carriage driver reports no overtemperature or short now: DIAG fault cleared.");
+  return true;
+}
+
+// Every loop() pass: both DIAG pins. Two GPIO reads; nothing blocks unless a fault was just confirmed.
+static void diagLoop() {
+  uint32_t nowMs = millis();
+  uint32_t nowUs = micros();
+  bool ota = otaActive.load();
+
+  bool aEn = ENABLE_ARC_AXIS && arcMotorEnabled;
+  bool aHigh = digitalRead(PIN_DIAG_ARC) == HIGH;
+  if (aHigh && diag::benchLatch(ENABLE_ARC_AXIS, ARC_DIAG_WIRED, aEn)) diagSeenHigh[0] = true;
+  if (diag::watch(arcDiag, diag::watched(ENABLE_ARC_AXIS, ARC_DIAG_WIRED, aEn, ota),
+                  nowMs - arcEnabledAtMs, aHigh, nowUs)) {
+    arcDiagFault();
+  }
+
+  bool cEn = ENABLE_CARRIAGE_AXIS && cMotorEnabled;
+  bool cHigh = digitalRead(PIN_DIAG_CARRIAGE) == HIGH;
+  if (cHigh && diag::benchLatch(ENABLE_CARRIAGE_AXIS, CARRIAGE_DIAG_WIRED, cEn)) diagSeenHigh[1] = true;
+  if (diag::watch(carDiag, diag::watched(ENABLE_CARRIAGE_AXIS, CARRIAGE_DIAG_WIRED, cEn, ota),
+                  nowMs - cEnabledAtMs, cHigh, nowUs)) {
+    carriageDiagFault();
+  }
+
+  if (ENABLE_CARRIAGE_AXIS) serviceCarriageDiagRead();
+}
+
+// "not wired" (flag false), "ok", "FAULT", or "axis off" (ENABLE_*_AXIS false).
+static const char *diagStateText(bool axisOn, bool wired, bool faulted) {
+  if (!axisOn) return "axis off";
+  if (faulted) return "FAULT";
+  if (!wired) return "not wired";
+  return "ok";
+}
+static const char *arcDiagStateText() { return diagStateText(ENABLE_ARC_AXIS, ARC_DIAG_WIRED, arcDiagFaulted); }
+static const char *cDiagStateText() { return diagStateText(ENABLE_CARRIAGE_AXIS, CARRIAGE_DIAG_WIRED, cDiagFaulted); }
+static const char *arcDiagFlagsText() {
+  if (!arcDiagFaulted) return "";
+  return arcDiagFlagsReady.load() ? arcDiagFlags : "reading the driver flags...";
+}
+static const char *cDiagFlagsText() {
+  if (!cDiagFaulted) return "";
+  return cDiagFlagsReady.load() ? cDiagFlags : "the driver flags are read once the arc is at rest...";
+}
+
+static void printDiagStatus() {
+  Serial.println();
+  Serial.printf("DIAG: arc (GPIO %d): %s%s%s   carriage (GPIO %d): %s%s%s\n",
+                PIN_DIAG_ARC, arcDiagStateText(), arcDiagFaulted ? ", " : "", arcDiagFlagsText(),
+                PIN_DIAG_CARRIAGE, cDiagStateText(), cDiagFaulted ? ", " : "", cDiagFlagsText());
+  Serial.printf("  flags: ARC_DIAG_WIRED %s, CARRIAGE_DIAG_WIRED %s; confirm %lu us, arm %lu ms\n",
+                ARC_DIAG_WIRED ? "true" : "false", CARRIAGE_DIAG_WIRED ? "true" : "false",
+                (unsigned long)DIAG_CONFIRM_US, (unsigned long)DIAG_ARM_MS);
+  Serial.printf("  bench: GPIO %d now %s, seen HIGH since boot: %s   GPIO %d now %s, seen HIGH since boot: %s\n",
+                PIN_DIAG_ARC, digitalRead(PIN_DIAG_ARC) == HIGH ? "HIGH" : "LOW", diagSeenHigh[0] ? "yes" : "no",
+                PIN_DIAG_CARRIAGE, digitalRead(PIN_DIAG_CARRIAGE) == HIGH ? "HIGH" : "LOW", diagSeenHigh[1] ? "yes" : "no");
+  Serial.println("  (seen HIGH is latched only while that driver is disabled or its DIAG flag is false)");
+}
+
+// The DIAG fields of the status JSON (a fragment that starts with a comma, no closing brace).
+static int diagJson(char *buf, size_t n) {
+  return snprintf(buf, n,
+           ",\"adiag\":\"%s\",\"adiagflags\":\"%s\",\"cdiag\":\"%s\",\"cdiagflags\":\"%s\","
+           "\"darcpin\":%d,\"darcraw\":%d,\"darcseen\":%d,\"dcarpin\":%d,\"dcarraw\":%d,\"dcarseen\":%d",
+           arcDiagStateText(), arcDiagFlagsText(), cDiagStateText(), cDiagFlagsText(),
+           PIN_DIAG_ARC, digitalRead(PIN_DIAG_ARC) == HIGH ? 1 : 0, diagSeenHigh[0] ? 1 : 0,
+           PIN_DIAG_CARRIAGE, digitalRead(PIN_DIAG_CARRIAGE) == HIGH ? 1 : 0, diagSeenHigh[1] ? 1 : 0);
+}
+
 // ---- Web ----
 
 const char PAGE[] PROGMEM = R"rawliteral(
@@ -1769,6 +1969,8 @@ const char PAGE[] PROGMEM = R"rawliteral(
   #cmsg { font-size: 1.3em; margin: 0.8em 0; min-height: 2.6em; }
   #cnotice { color: #b71c1c; margin: 0.5em 0; min-height: 1.4em; }
   #cinfo { color: #555; line-height: 1.5; }
+  #dinfo { color: #555; line-height: 1.5; }
+  .dfault { color: #b71c1c; font-weight: bold; }
   #ver { color: #777; font-size: 0.8em; line-height: 1.5; margin-top: 2em; white-space: pre-line; }
 </style></head><body>
 <h1>Boom (13)</h1>
@@ -1821,6 +2023,10 @@ const char PAGE[] PROGMEM = R"rawliteral(
   </div>
   <div id="cnotice"></div>
   <div id="cinfo"></div>
+</div>
+<div id="diagsec" class="sec">
+  <h2>Drivers (DIAG)</h2>
+  <div id="dinfo">-</div>
 </div>
 <div id="ver"></div>
 <script>
@@ -1941,6 +2147,7 @@ function render(s, fromPoll) {
   paintShake(shownLevel(s, fromPoll), s);
   updateSweepLabel(s);
   renderCar(s);
+  renderDiag(s);
   document.getElementById('notice').textContent = s.notice;
   var info = 'Home: ' + s.home + ' end | up ' + s.up + ' s';
   if (s.cal) {
@@ -2062,6 +2269,31 @@ function renderCar(s) {
   t += '<br><small>Distances use a CALCULATED ' + s.cspm.toFixed(0) + ' steps/mm, not yet calibrated. Driver UART address ' + (s.caddr < 0 ? 'none' : s.caddr) + '.</small>';
   cinfo.innerHTML = t;
 }
+// ---- DIAG section: per driver "not wired" / "ok" / "FAULT" + flags, and the bench readout ----
+function dline(name, pin, state, flags) {
+  var d = document.createElement('div');
+  d.appendChild(document.createTextNode(name + ' driver DIAG (GPIO ' + pin + '): '));
+  var b = document.createElement('span');
+  b.textContent = state;
+  if (state === 'FAULT') b.className = 'dfault';
+  d.appendChild(b);
+  if (flags) d.appendChild(document.createTextNode(' - ' + flags));
+  return d;
+}
+function renderDiag(s) {
+  var el = document.getElementById('dinfo');
+  el.textContent = '';
+  el.appendChild(dline('Arc', s.darcpin, s.adiag, s.adiagflags));
+  el.appendChild(dline('Carriage', s.dcarpin, s.cdiag, s.cdiagflags));
+  var b = document.createElement('small');
+  b.textContent = 'Bench: GPIO ' + s.darcpin + ' now ' + (s.darcraw ? 'HIGH' : 'LOW') + ', seen HIGH since boot: ' +
+    (s.darcseen ? 'yes' : 'no') + ' | GPIO ' + s.dcarpin + ' now ' + (s.dcarraw ? 'HIGH' : 'LOW') +
+    ', seen HIGH since boot: ' + (s.dcarseen ? 'yes' : 'no') +
+    ' (latched only while that driver is disabled or its DIAG is not wired). DIAG is not an emergency stop.';
+  var w = document.createElement('div');
+  w.appendChild(b);
+  el.appendChild(w);
+}
 var cx = document.getElementById('cxtra');
 function ccmd(url) { fetch(url).then(poll, poll); }
 cstop.onclick = function () { ccmd('/stop'); };
@@ -2117,7 +2349,7 @@ static void sendStatus() {
     nn += snprintf(shakeNames + nn, sizeof(shakeNames) - nn, "%s\"%s\"", i ? "," : "", SHAKE_PRESET_NAMES[i]);
     np += snprintf(shakePcts + np, sizeof(shakePcts) - np, "%s%.1f", i ? "," : "", (double)(SHAKE_PRESET_DEPTH[i] * 100.0f));
   }
-  char buf[2600];
+  char buf[3200];
   int len = snprintf(buf, sizeof(buf),
            "{\"state\":\"%s\",\"purpose\":\"%s\",\"cal\":%d,\"pos\":%ld,\"travel\":%ld,\"span\":%ld,"
            "\"speed\":%lu,\"min\":%lu,\"max\":%lu,\"spd\":%.2f,\"sweep\":%.0f,"
@@ -2137,6 +2369,10 @@ static void sendStatus() {
            ENABLE_ARC_AXIS ? 1 : 0, ENABLE_CARRIAGE_AXIS ? 1 : 0);
   if (len > 0 && (size_t)len < sizeof(buf)) {
     int more = carriageJson(buf + len, sizeof(buf) - len);   // empty when the carriage is switched off
+    if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
+  }
+  if (len > 0 && (size_t)len < sizeof(buf)) {
+    int more = diagJson(buf + len, sizeof(buf) - len);   // both drivers' DIAG, always present
     if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
   }
   if (len > 0 && (size_t)len < sizeof(buf) - 1) {
@@ -2368,6 +2604,7 @@ static void onOtaStart() {
   otaActive.store(true);
   if (stepper) stepper->disableOutputs();
   digitalWrite(PIN_EN, HIGH);
+  arcMotorEnabled = false;   // already false: OTA is only accepted with both motors disabled
   if (stepper2) stepper2->disableOutputs();
   if (ENABLE_CARRIAGE_AXIS) digitalWrite(PIN_EN2, HIGH);
   Serial.println("OTA update started (motors disabled).");
@@ -2430,6 +2667,7 @@ static void startAccessPoint() {
 static void printStatus() {
   if (ENABLE_ARC_AXIS) printArcStatus();
   if (ENABLE_CARRIAGE_AXIS) printCarriageStatus();
+  printDiagStatus();
 }
 
 // ---- Serial ----
@@ -2467,6 +2705,10 @@ void setup() {
   // keeps the arc driver disabled for good: EN is the only arc pin that is configured.
   pinMode(PIN_EN, OUTPUT);
   digitalWrite(PIN_EN, HIGH);
+  // DIAG inputs: internal pull-downs on (the external 10k to GND is still required). Configured
+  // whatever the flags say, for the bench readout; they act only once *_DIAG_WIRED is true.
+  pinMode(PIN_DIAG_ARC, INPUT_PULLDOWN);
+  pinMode(PIN_DIAG_CARRIAGE, INPUT_PULLDOWN);
   if (ENABLE_CARRIAGE_AXIS) {
     pinMode(PIN_EN2, OUTPUT);
     digitalWrite(PIN_EN2, HIGH);
@@ -2545,6 +2787,15 @@ void setup() {
   }
 
   if (ENABLE_CARRIAGE_AXIS) carriageSetup();
+
+  Serial.println();
+  Serial.printf("DIAG inputs: arc GPIO %d (%s), carriage GPIO %d (%s). Confirm %lu us, arm %lu ms after enable.\n",
+                PIN_DIAG_ARC, !ENABLE_ARC_AXIS ? "axis off: ignored" : ARC_DIAG_WIRED ? "WATCHED while enabled" : "not wired: ignored",
+                PIN_DIAG_CARRIAGE, !ENABLE_CARRIAGE_AXIS ? "axis off: ignored" : CARRIAGE_DIAG_WIRED ? "WATCHED while enabled" : "not wired: ignored",
+                (unsigned long)DIAG_CONFIRM_US, (unsigned long)DIAG_ARM_MS);
+  Serial.printf("  raw levels now: GPIO %d %s, GPIO %d %s. DIAG is not an e-stop.\n",
+                PIN_DIAG_ARC, digitalRead(PIN_DIAG_ARC) == HIGH ? "HIGH" : "LOW",
+                PIN_DIAG_CARRIAGE, digitalRead(PIN_DIAG_CARRIAGE) == HIGH ? "HIGH" : "LOW");
 
   // WiFi last, so the motor hardware is already safe while it connects.
   Serial.println();
@@ -2674,6 +2925,8 @@ void loop() {
     updateLimit(inLimit);
     updateLimit(outLimit);
   }
+  // Both DIAG pins, every pass (a confirmed fault stops that axis before its state machine runs).
+  diagLoop();
 
   if (ENABLE_ARC_AXIS) arcLoop();
   if (ENABLE_CARRIAGE_AXIS) carriageLoop();

@@ -22,11 +22,9 @@ static_assert(DIAG_ARM_MS <= 1000, "DIAG_ARM_MS looks wrong (more than 1 s)");
 static_assert(PIN_DIAG_ARC != PIN_DIAG_CARRIAGE, "the two DIAG pins must differ");
 
 // One DIAG input. `high` / `sinceUs` track a HIGH level until it has lasted DIAG_CONFIRM_US.
-// `seenHigh` is the bench latch (see benchLatch()).
 struct Monitor {
   bool high = false;
   uint32_t sinceUs = 0;
-  bool seenHigh = false;
 };
 
 // The pin is watched for a fault: the axis is compiled in, the wire is fitted (the *_DIAG_WIRED
