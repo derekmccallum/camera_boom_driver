@@ -1,6 +1,8 @@
 // carriage_sim.cpp - host test for sketches/13_boom_radius/carriage.h (the carriage's pure maths).
 // Checks conversions, clamping, speed and acceleration, move time and the web-parameter parsers
 // against the real config.h. The static_asserts in carriage.h already ran at compile time.
+// Also tests diag.h: the DIAG confirm / arm timing, when a DIAG pin is watched or bench-latched,
+// and the decoding of the GSTAT / DRV_STATUS flags.
 //
 // Build and run (from the repository root):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/13_boom_radius \
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include "carriage.h"
+#include "diag.h"
 
 static int g_fail = 0, g_run = 0;
 #define CHECK(cond) do { g_run++; if (!(cond)) { g_fail++; std::printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -149,6 +152,80 @@ int main() {
   CHECK(stateAfterHalt(false, false) == C_IDLE);
   CHECK(stateAfterHalt(true, true) == C_IDLE);
   CHECK(stateAfterHalt(true, false) == C_IDLE);
+
+  // ---- DIAG fault inputs (diag.h) ----
+  {
+    using namespace diag;
+    // Watched only when the axis is on, the wire is fitted, the driver is enabled and no OTA runs.
+    for (int m = 0; m < 16; m++) {
+      bool ax = m & 1, wi = m & 2, en = m & 4, ota = m & 8;
+      CHECK(watched(ax, wi, en, ota) == (ax && wi && en && !ota));
+      // The bench latch is exactly "this pin cannot fault now" (OTA aside: the driver is disabled then).
+      CHECK(benchLatch(ax, wi, en) == !(ax && wi && en));
+    }
+    const uint32_t T0 = 1000000;
+    // A HIGH that lasts DIAG_CONFIRM_US counts; one microsecond less does not.
+    Monitor a;
+    CHECK(!watch(a, true, DIAG_ARM_MS, true, T0));
+    CHECK(!watch(a, true, DIAG_ARM_MS, true, T0 + DIAG_CONFIRM_US - 1));
+    CHECK(watch(a, true, DIAG_ARM_MS, true, T0 + DIAG_CONFIRM_US));
+    CHECK(watch(a, true, DIAG_ARM_MS + 5, true, T0 + DIAG_CONFIRM_US + 10));   // stays confirmed while HIGH
+    // A LOW reading restarts the timing (a glitch is not a fault).
+    Monitor b;
+    CHECK(!watch(b, true, 100, true, T0));
+    CHECK(!watch(b, true, 100, false, T0 + DIAG_CONFIRM_US / 2));
+    CHECK(!watch(b, true, 100, true, T0 + DIAG_CONFIRM_US));
+    CHECK(!watch(b, true, 100, true, T0 + DIAG_CONFIRM_US + DIAG_CONFIRM_US / 2));
+    CHECK(watch(b, true, 100, true, T0 + 2 * DIAG_CONFIRM_US));
+    // Inside the arm time it is ignored, and the timing only starts once armed.
+    Monitor c;
+    for (uint32_t ms = 0; ms < DIAG_ARM_MS; ms++) CHECK(!watch(c, true, ms, true, T0 + ms * 1000));
+    uint32_t armedUs = T0 + DIAG_ARM_MS * 1000;
+    CHECK(!watch(c, true, DIAG_ARM_MS, true, armedUs));
+    CHECK(!watch(c, true, DIAG_ARM_MS, true, armedUs + DIAG_CONFIRM_US - 1));
+    CHECK(watch(c, true, DIAG_ARM_MS + 1, true, armedUs + DIAG_CONFIRM_US));
+    // Not watched (unwired, disabled, OTA): never a fault, and the timing restarts.
+    Monitor d2;
+    for (uint32_t t = 0; t < 100000; t += 500) CHECK(!watch(d2, false, 1000, true, T0 + t));
+    CHECK(!watch(d2, true, 1000, true, T0 + 100000));   // first watched pass: timing starts here
+    CHECK(watch(d2, true, 1000, true, T0 + 100000 + DIAG_CONFIRM_US));
+    // micros() wrap-around.
+    Monitor e;
+    CHECK(!watch(e, true, 1000, true, 0xFFFFFF00u));
+    CHECK(watch(e, true, 1000, true, 0xFFFFFF00u + DIAG_CONFIRM_US));
+    // millis() wrap-around in the caller's msSinceEnable (unsigned difference).
+    uint32_t enabledAt = 0xFFFFFFF0u, nowMs = enabledAt + DIAG_ARM_MS;   // wraps past 0
+    CHECK((uint32_t)(nowMs - enabledAt) == DIAG_ARM_MS);
+
+    // Fault flags that block switching the driver on again.
+    CHECK(!stillFaulted(0));
+    CHECK(!stillFaulted(DRV_OTPW | DRV_T120 | DRV_T143));
+    CHECK(stillFaulted(DRV_OT));
+    CHECK(stillFaulted(DRV_S2GA) && stillFaulted(DRV_S2GB) && stillFaulted(DRV_S2VSA) && stillFaulted(DRV_S2VSB));
+    CHECK(!stillFaulted(1ul << 6 | 1ul << 7 | 1ul << 31));   // open load and standstill do not block
+
+    // Decoded text.
+    char buf[200];
+    describe(false, 0, 0, buf, sizeof buf);
+    CHECK(std::strstr(buf, "failed") != nullptr);
+    describe(true, 0, 0, buf, sizeof buf);
+    CHECK(std::strcmp(buf, "GSTAT: none; DRV_STATUS: none") == 0);
+    describe(true, GSTAT_DRV_ERR, DRV_OT | DRV_OTPW | DRV_T120 | DRV_T143 | DRV_T150 | DRV_T157, buf, sizeof buf);
+    CHECK(std::strstr(buf, "drv_err") && std::strstr(buf, "ot (overtemperature)") && std::strstr(buf, "otpw") &&
+          std::strstr(buf, "t157") && std::strstr(buf, "t120"));
+    describe(true, GSTAT_DRV_ERR | GSTAT_UV_CP | GSTAT_RESET, DRV_SHORTS, buf, sizeof buf);
+    CHECK(std::strstr(buf, "uv_cp") && std::strstr(buf, "reset") && std::strstr(buf, "s2ga") &&
+          std::strstr(buf, "s2gb") && std::strstr(buf, "s2vsa") && std::strstr(buf, "s2vsb"));
+    CHECK(std::strchr(buf, '"') == nullptr && std::strchr(buf, '\\') == nullptr);   // JSON-safe
+    // Everything set: fits the sketch's 200-byte buffer without being cut.
+    int need = describe(true, 0x07, 0xFFFFFFFFul, buf, sizeof buf);
+    CHECK(need > 0 && (size_t)need < sizeof buf && std::strlen(buf) == (size_t)need);
+    // A small buffer is cut, terminated and not overrun.
+    char tiny[24];
+    std::memset(tiny, 'x', sizeof tiny);
+    describe(true, 0x07, 0xFFFFFFFFul, tiny, 16);
+    CHECK(std::strlen(tiny) <= 15 && tiny[16] == 'x');
+  }
 
   std::printf("carriage_sim: %d checks, %d failed\n", g_run, g_fail);
   if (g_fail == 0) std::printf("ALL CHECKS PASSED\n");

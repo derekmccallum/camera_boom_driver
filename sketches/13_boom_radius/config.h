@@ -334,6 +334,26 @@ constexpr float CARRIAGE_LEAVE_MAX_MM = 10.0f;
 // differs by more than this (smaller errors are only logged). About 50 steps, as on the arc.
 constexpr float CARRIAGE_ERROR_REZERO_MM = 0.6f;
 
+// ================= TMC2209 DIAG fault inputs (both drivers). NOTHING IS WIRED YET =================
+// Each Adafruit TMC2209 (ADA6121) DIAG output goes to its own ESP32 input. The module documentation
+// describes DIAG as going HIGH on a driver error (overtemperature shutdown or short circuit) or on a
+// stall, and as cleared by EN going HIGH. StallGuard is NOT configured (TCOOLTHRS stays 0, SGTHRS is
+// not set), so DIAG is taken to mean a driver error. UNVERIFIED: which other conditions raise DIAG.
+// DIAG is NOT an e-stop and does not detect a missing motor, a broken motor wire or the 12 V being cut.
+// DIAG is 3.3 V logic: each driver's VDD is on the ESP32's 3V3.
+constexpr int PIN_DIAG_ARC      = 32;   // arc driver DIAG (user's plan, not wired)
+constexpr int PIN_DIAG_CARRIAGE = 33;   // carriage driver DIAG (user's plan, not wired)
+// A pin is ignored completely (no fault can come from it) until its flag is true. Set each one true
+// only after fitting that driver's DIAG wire AND its 10k pull-down from the GPIO to GND at the ESP32
+// end (so a disconnected wire reads LOW). The internal pull-downs on GPIO 32/33 are also switched
+// on, but the external 10k is still required. Setting each flag true is a separate, deliberate step.
+// If ENABLE_ARC_AXIS / ENABLE_CARRIAGE_AXIS is false, that axis's DIAG is ignored too.
+constexpr bool ARC_DIAG_WIRED      = false;
+constexpr bool CARRIAGE_DIAG_WIRED = false;
+// FIRST GUESSES, from the Can-Roller (FAULT_CONFIRM_US / FAULT_ARM_MS there), not tuned on this rig:
+constexpr uint32_t DIAG_CONFIRM_US = 1000;   // DIAG must stay HIGH this long before it counts as a fault
+constexpr uint32_t DIAG_ARM_MS     = 50;     // DIAG is ignored for this long after that driver's EN goes LOW
+
 // ---- WiFi / web ----
 // Station mode: join the home network and take a DHCP address.
 constexpr char HOSTNAME[] = "boom";   // DHCP hostname; also http://boom.local via mDNS
