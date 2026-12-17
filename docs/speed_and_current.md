@@ -187,6 +187,48 @@ Sketch 13 adds the carriage axis. Both drivers are set from the sketch and run f
 - The carriage speeds (5 to 80 mm/s, default 30; 80 steps/mm gives 400 to 6400 steps/s) and the ramp (0.5 s) are first guesses. 80 mm/s is only 2 motor revolutions per second (120 rpm). A rough calculation from the 17HS4023's listed 4.0 ohm and 3.2 mH (not a datasheet torque curve) puts the voltage it needs at 0.7 A and 120 rpm at about 5 V, well inside 12 V, so torque loss with speed should not limit it at these speeds. Still check `CARRIAGE_SPEED_MAX` loaded before relying on it.
 - Do not raise `CARRIAGE_RMS_CURRENT_MA` above 700: the motor is a Usongshine 17HS4023 pancake (model from its label, user 2026-12-15), listed at 0.7 A per phase (one listing says 1.0 A). 500 mA gives very roughly 9 to 10 N.cm holding (torque scales with current, an estimate), against an estimated 1 to 2 N.cm needed to accelerate about 1 kg at the planned ramps and to hold it against the centrifugal pull of a fast arc swing.
 
+## Sketch 14: radius profile (UNTESTED on hardware; compiles)
+
+During a boom RUN move the carriage follows a curve of the boom's progress p (0 to 1 = the fraction of the RUN move's distance done, from the boom's actual step position). It moves only between p0 = `PROFILE_START_FRAC` (0.10) and p1 = `PROFILE_END_FRAC` (0.90); u = (p - p0) / (p1 - p0), clamped to 0..1. Radii are in mm from the IN sensor. The code is in `profile.h`, host-tested by `tools/profile_sim`.
+
+| Mode | r(u) | Start | End | Peak dr/du | Peak d2r/du2 |
+|---|---|---|---|---|---|
+| In then back out | Outer - span (1 - cos 2 pi u) / 2 | Outer | Outer (Inner at mid-travel) | pi span | 2 pi^2 span |
+| Start out, go in | Outer - span (1 - cos pi u) / 2 | Outer | Inner | pi span / 2 | pi^2 span / 2 |
+| Start in, go out | Inner + span (1 - cos pi u) / 2 | Inner | Outer | pi span / 2 | pi^2 span / 2 |
+
+span = Outer - Inner, at least `PROFILE_MIN_SPAN_MM` (5 mm). Both are clamped to the carriage working range.
+
+### Feasibility check (before every profile START)
+
+T_active = the shortest time the boom can take from p0 to p1 = 0.8 x distance / v_peak, with v_peak = min(base speed x (1 + preset depth), `LEG_SPEED_MAX_HZ`): the handheld feel's worst case, capped at the boom's top speed.
+
+- Peak carriage speed = k1 x span / T_active (k1 = pi for the dip, pi/2 one-way).
+- Peak carriage acceleration = k2 x span / T_active^2 (k2 = 2 pi^2 for the dip, pi^2/2 one-way), **plus** k1 x span x a_boom / (0.8 x distance) whenever the boom can change speed inside the window (its start or end ramp reaches past 10 % / 90 % of the move, or a handheld feel preset is on). The second term is my addition to the brief's formula: the carriage's acceleration is r''(u) u'^2 + r'(u) u'', and u'' is not zero while the boom accelerates. a_boom is the boom's acceleration setting (speed / ramp), an upper bound because FastAccelStepper never exceeds it. It makes the check stricter, never looser.
+- Limits: `PROFILE_SPEED_MARGIN` (0.8) x `CARRIAGE_SPEED_MAX` (80 mm/s) = 64 mm/s, and 0.8 x `CARRIAGE_FOLLOW_ACCEL_MAX` (200 mm/s^2) = 160 mm/s^2. The other 20 % is headroom for the position correction.
+- Both needs scale with the span, so the refusal message gives the largest span that would pass: span x min(64 / needed speed, 160 / needed acceleration).
+- The check uses the distance of THIS move (from where the boom is now to the end START goes to). After a STOP mid-leg, the next START has a shorter move, so the same span may be refused.
+- The check is made at START (and again just before the boom starts, after positioning the arm). Raising the speed or ramp slider during a profile run is NOT re-checked: the carriage then falls behind (it is capped at 80 mm/s and 200 mm/s^2) and the larger tracking error is recorded.
+
+Examples from `tools/profile_sim` (15,600 steps of travel, about 110 degrees at the estimated 142.2 steps/degree; ramp 0.4 s; no handheld feel):
+
+| Boom speed | Largest dip (In then back out) | Largest one-way |
+|---|---|---|
+| 4571 Hz (slowest, 6 s for 180 degrees) | 55.6 mm | 111.2 mm |
+| 12189 Hz (fastest, 2.5 s for 180 degrees) | 6.0 mm | 18.7 mm |
+
+So at fast boom speeds only a small profile is possible with the carriage's 80 mm/s top speed. With Shaky (60 %) the slow case is limited further, because v_peak is 1.6 x the base and the boom-acceleration term applies.
+
+### Following
+
+Every `PROFILE_UPDATE_MS` (20 ms) loop() reads the boom's position and speed, computes the profile point r and its rate (the shape's slope x the boom's speed / distance, a feed-forward), and sends the carriage `setSpeedInHz(|v|)` + `moveTo(r + lead)`, where v = feed-forward + `PROFILE_TRACK_GAIN_PER_S` (3 /s) x position error, capped at `CARRIAGE_SPEED_MAX`, and lead = 1.5 x the braking distance at that speed (`PROFILE_LEAD_BRAKING_FACTOR`), so the speed command sets the pace and the carriage does not brake between updates. The target is clamped to Inner..Outer. The acceleration is set once to `CARRIAGE_FOLLOW_ACCEL_MAX` when the follow begins and never changed during it. In the simplified model in `tools/profile_sim` the largest error is 0.2 to 0.4 mm for feasible settings; the real figure must be measured.
+
+`CARRIAGE_FOLLOW_ACCEL_MAX` = 200 mm/s^2 (16,000 steps/s^2) is deliberately gentle, about 0.02 g: only a little above a normal carriage move at full speed (80 mm/s over 0.5 s = 160 mm/s^2). My rough estimate is that the 17HS4023 at 500 mA (very roughly 9 N.cm, so about 14 N at the 6.4 mm radius of the 20-tooth pulley) could accelerate a 1 kg carriage (a guess) at about 14 m/s^2 before friction, some 70 times harder, so torque is not the limit. The drop arm and camera swinging like a pendulum when the carriage speeds up or slows down is. Tune it on footage.
+
+### Combined current with both motors moving at once (UNTESTED)
+
+The profile is the first time both motors accelerate and move together (whatever `CONCURRENT_AXES_ALLOWED` says). The motor RMS currents are the same as in sketch 13: about 800 mA (arc) + 500 mA (carriage) = 1.3 A RMS of motor current. My rough estimate of the draw from the 12 V supply: coil losses of about 3.2 W (arc, 2 coils x 0.8^2 x 2.5 ohm measured) + 2 W (carriage, 2 x 0.5^2 x 4.0 ohm listed), plus the mechanical power (a few W for the arc at the fast end, well under 1 W for the carriage) and the driver losses, so roughly 6 to 10 W, under 1 A at 12 V on average, with higher short peaks while both accelerate. Not measured. The 12 V brick's voltage, current rating and polarity are still NOT confirmed (its label has not been read). Measure the supply current with both motors running a profile at the fastest feasible settings before relying on it, and keep the 3 A fuse plan.
+
 ## How to change them
 
 - **Slower or faster runs:** change `SWEEP_TIME_SLOWEST_S` / `SWEEP_TIME_FASTEST_S` (both must be longer than `RAMP_TIME_S`). A longer slowest time lowers the slider minimum, for example 30 s gives about 865 Hz.
