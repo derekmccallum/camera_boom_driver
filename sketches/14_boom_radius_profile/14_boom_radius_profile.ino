@@ -2274,11 +2274,11 @@ static int profileJson(char *buf, size_t n) {
   bool cal = cCalibrated;
   return snprintf(buf, n,
            ",\"prof\":1,\"pmode\":%d,\"pmodes\":[%s],\"pouter\":%.1f,\"pinner\":%.1f,\"plo\":%.1f,\"phi\":%.1f,"
-           "\"pminspan\":%.1f,\"pphase\":\"%s\",\"pfv\":%d,\"pok\":%d,\"pneedv\":%.1f,\"plimv\":%.1f,\"pneeda\":%.0f,"
+           "\"pminspan\":%.1f,\"pp0\":%.0f,\"pp1\":%.0f,\"pphase\":\"%s\",\"pfv\":%d,\"pok\":%d,\"pneedv\":%.1f,\"plimv\":%.1f,\"pneeda\":%.0f,"
            "\"plima\":%.0f,\"pmaxspan\":%.1f,\"prun\":%d,\"perr\":%.2f,\"plasterr\":%.2f,\"plastend\":%.2f,\"poutcome\":\"%s\"",
            (int)m, names, (double)pair.outer, (double)pair.inner,
            cal ? (double)pRangeLo() : 0.0, cal ? (double)pRangeHi() : (double)CARRIAGE_MAX_TRAVEL_MM,
-           (double)PROFILE_MIN_SPAN_MM, PPHASE_NAMES[ph],
+           (double)PROFILE_MIN_SPAN_MM, (double)(PROFILE_START_FRAC * 100.0f), (double)(PROFILE_END_FRAC * 100.0f), PPHASE_NAMES[ph],
            haveF && f.valid ? 1 : 0, haveF && f.ok ? 1 : 0, haveF ? (double)f.needSpeedMmps : 0.0,
            (double)(PROFILE_SPEED_MARGIN * CARRIAGE_SPEED_MAX), haveF ? (double)f.needAccelMmps2 : 0.0,
            (double)(PROFILE_SPEED_MARGIN * CARRIAGE_FOLLOW_ACCEL_MAX), haveF ? (double)(f.maxSpanMm > 9999.0f ? 9999.0f : f.maxSpanMm) : 0.0,
@@ -2355,6 +2355,14 @@ const char PAGE[] PROGMEM = R"rawliteral(
   #cnotice { color: #b71c1c; margin: 0.5em 0; min-height: 1.4em; }
   #cinfo { color: #555; line-height: 1.5; }
   #dinfo { color: #555; line-height: 1.5; }
+  #prow { display: flex; flex-wrap: wrap; gap: 0.5em; margin-top: 0.5em; }
+  #prow button { flex: 1 1 40%; min-height: 56px; font-size: 1.2em; padding: 0.8em 0.1em; touch-action: manipulation; }
+  #prow button.on { background: #6a1b9a; outline: 4px solid #38006b; font-weight: bold; }
+  #prow button.on:disabled { background: #a58bb1; outline-color: #c3b3cb; }
+  #poval, #pival { font-size: 2em; }
+  #pnote { color: #b71c1c; margin: 0.5em 0; min-height: 1.4em; }
+  #pfeas, #perr { margin: 0.6em 0; line-height: 1.5; }
+  .pbad { color: #b71c1c; font-weight: bold; }
   .dfault { color: #b71c1c; font-weight: bold; }
   #ver { color: #777; font-size: 0.8em; line-height: 1.5; margin-top: 2em; white-space: pre-line; }
 </style></head><body>
@@ -2408,6 +2416,23 @@ const char PAGE[] PROGMEM = R"rawliteral(
   </div>
   <div id="cnotice"></div>
   <div id="cinfo"></div>
+</div>
+<div id="profsec" class="sec" style="display:none">
+  <h2>Radius profile</h2>
+  <div id="pnote"></div>
+  <div id="prow"></div>
+  <div class="sliderbox">
+    <div>Outer: <span id="poval">-</span> mm from IN</div>
+    <input id="po" type="range" min="0" max="1" step="1" value="0" disabled>
+  </div>
+  <div class="sliderbox">
+    <div>Inner: <span id="pival">-</span> mm from IN</div>
+    <input id="pin" type="range" min="0" max="1" step="1" value="0" disabled>
+  </div>
+  <div id="pfeas"></div>
+  <div id="perr"></div>
+  <small>During START moves only, the arm follows the boom's progress: it moves between <span id="pp0">-</span> % and <span id="pp1">-</span> % of the move and
+  has settled before the boom stops. Changes apply at the next START. Not saved: Off after a restart.</small>
 </div>
 <div id="diagsec" class="sec">
   <h2>Drivers (DIAG)</h2>
@@ -2492,7 +2517,12 @@ function pressShake(i) {
     .then(function (s) { if (id === pressId) render(s, false); })
     .catch(function () { if (id === pressId) { pendingLevel = null; poll(); } });
 }
+// Sketch 14: while the radius profile positions the arm before a START, the boom is still at rest
+// but the START button is a STOP.
+function positioning(s) { return s.prof === 1 && s.pphase === 'positioning'; }
+function arcRunning(s) { return RUNNING.indexOf(s.state) >= 0 || positioning(s); }
 function text(s) {
+  if (positioning(s)) return 'Positioning the arm for the radius profile, then the boom starts. STOP cancels.';
   if (s.state === 'BOOT_WAIT') return 'Calibrating by itself in ' + s.count + ' s. STOP cancels.';
   if (s.state === 'CAL_FAR') return 'Calibrating: seeking the far (' + s.far + ') sensor...';
   if (s.state === 'CAL_MEASURE') return 'Calibrating: measuring to the home (' + s.home + ') sensor...';
@@ -2508,7 +2538,7 @@ function text(s) {
 }
 function render(s, fromPoll) {
   st = s;
-  var running = RUNNING.indexOf(s.state) >= 0;
+  var running = arcRunning(s);
   var dead = DEAD.indexOf(s.state) >= 0;
   var at = s.state === 'READY' || s.state === 'HALTED';
   go.className = '';
@@ -2532,6 +2562,7 @@ function render(s, fromPoll) {
   paintShake(shownLevel(s, fromPoll), s);
   updateSweepLabel(s);
   renderCar(s);
+  renderProf(s, fromPoll);
   renderDiag(s);
   document.getElementById('notice').textContent = s.notice;
   var info = 'Home: ' + s.home + ' end | up ' + s.up + ' s';
@@ -2550,6 +2581,8 @@ function poll() {
       cmsg.textContent = 'No connection to the boom...';
       go.disabled = true; homeBtn.disabled = true; resetBtn.disabled = true; disableBtn.disabled = true;
       cgo.disabled = cin.disabled = cmid.disabled = cout.disabled = cres.disabled = cdis.disabled = ccal.disabled = true;
+      profBtns.forEach(function (b) { b.disabled = true; });
+      po.disabled = pin.disabled = true;
     });
 }
 function cmd(url) {
@@ -2558,7 +2591,7 @@ function cmd(url) {
 }
 go.onclick = function () {
   if (!st) return;
-  cmd(RUNNING.indexOf(st.state) >= 0 ? '/stop' : '/start');
+  cmd(arcRunning(st) ? '/stop' : '/start');
 };
 homeBtn.onclick = function () { cmd('/home'); };
 disableBtn.onclick = function () { cmd('/disable'); };
@@ -2614,6 +2647,8 @@ var CTEXT = {
 };
 function ctext(s) {
   var t = CTEXT[s.cstate] || s.cstate;
+  if (s.cstate === 'MOVING' && s.cpurpose === 'prepos') t = 'Positioning the arm for the radius profile...';
+  if (s.cstate === 'MOVING' && s.cpurpose === 'follow') t = 'Following the boom (radius profile)...';
   if ((s.cstate === 'FAULT' || s.cstate === 'DRIVER_FAIL') && s.cfault) t += ' ' + s.cfault + '.';
   if (s.arc && (s.state === 'FAULT' || s.state === 'DRIVER_FAIL')) t += ' The arc axis has faulted: reset the board.';
   else if (s.cstate === 'FAULT' || s.cstate === 'DRIVER_FAIL') t += ' Press Calibrate radius to retry. The arc axis is not affected.';
@@ -2704,6 +2739,104 @@ cs.addEventListener('input', function () { draggingCS = true; csv.textContent = 
 cs.addEventListener('change', function () {
   fetch('/c/speed?mmps=' + cs.value).then(function () { draggingCS = false; poll(); },
                                           function () { draggingCS = false; });
+});
+// ---- Radius profile (sketch 14) ----
+var profsec = document.getElementById('profsec'), profRow = document.getElementById('prow');
+var po = document.getElementById('po'), pov = document.getElementById('poval');
+var pin = document.getElementById('pin'), piv = document.getElementById('pival');
+var profBtns = [], profKey = '', pPending = null, pPendingUntil = 0, pPressId = 0;
+var draggingPO = false, draggingPI = false;
+function buildProf(s) {
+  var key = JSON.stringify(s.pmodes);
+  if (key === profKey) return;
+  profKey = key;
+  profRow.textContent = '';
+  profBtns = [];
+  s.pmodes.forEach(function (n, i) {
+    var b = document.createElement('button');
+    b.textContent = n;
+    b.onclick = function () { pressProf(i); };
+    profRow.appendChild(b);
+    profBtns.push(b);
+  });
+}
+// As for the handheld feel buttons: a pressed mode stays highlighted until the board confirms it (or 3 s).
+function shownMode(s, fromPoll) {
+  if (pPending !== null) {
+    if (Date.now() > pPendingUntil) pPending = null;
+    else if (s.pmode === pPending) { if (fromPoll) pPending = null; }
+    else if (!fromPoll) pPending = null;
+  }
+  return pPending !== null ? pPending : s.pmode;
+}
+function paintProf(mode, s) {
+  var off = !s.ccal;
+  for (var i = 0; i < profBtns.length; i++) {
+    profBtns[i].className = i === mode ? 'on' : '';
+    profBtns[i].setAttribute('aria-pressed', i === mode ? 'true' : 'false');
+    profBtns[i].disabled = off;
+  }
+}
+function pressProf(i) {
+  if (!st || !st.prof || !st.ccal) return;
+  var id = ++pPressId;
+  pPending = i; pPendingUntil = Date.now() + 3000;
+  paintProf(i, st);
+  fetch('/profile?mode=' + i).then(function (r) { return r.json(); })
+    .then(function (s) { if (id === pPressId) render(s, false); })
+    .catch(function () { if (id === pPressId) { pPending = null; poll(); } });
+}
+function renderProf(s, fromPoll) {
+  profsec.style.display = s.prof ? '' : 'none';
+  if (!s.prof) return;
+  buildProf(s);
+  paintProf(shownMode(s, fromPoll), s);
+  document.getElementById('pp0').textContent = s.pp0;
+  document.getElementById('pp1').textContent = s.pp1;
+  var off = !s.ccal;
+  // A START refused by the profile is shown here too (it is also the boom's notice, at the top).
+  var refused = s.notice && s.notice.indexOf('Radius profile') === 0 ? s.notice : '';
+  document.getElementById('pnote').textContent = off ?
+    'Greyed out until the carriage is calibrated: press Calibrate radius first.' + (refused ? ' ' + refused : '') : refused;
+  po.disabled = pin.disabled = off;
+  po.min = pin.min = Math.ceil(s.plo); po.max = pin.max = Math.floor(s.phi);
+  if (!draggingPO) { po.value = Math.round(s.pouter); pov.textContent = s.pouter.toFixed(1); }
+  if (!draggingPI) { pin.value = Math.round(s.pinner); piv.textContent = s.pinner.toFixed(1); }
+  var span = (s.pouter - s.pinner).toFixed(1);
+  var f = document.getElementById('pfeas');
+  var forWhat = s.prun ? 'this run' : 'the next START at the current speed, ramp and handheld feel';
+  if (s.pmode === 0) f.textContent = 'Profile Off: START moves the boom only.';
+  else if (off) f.textContent = 'Needed carriage speed: - (calibrate the carriage first).';
+  else if (!s.pfv) f.textContent = 'Needed carriage speed: - (no boom move to check: the boom must be calibrated and not already at the end START goes to).';
+  else {
+    f.textContent = '';
+    var a = document.createElement('div');
+    a.textContent = 'Span ' + span + ' mm needs a peak carriage speed of ' + s.pneedv.toFixed(1) + ' mm/s (limit ' +
+      s.plimv.toFixed(0) + ') and ' + s.pneeda + ' mm/s² (limit ' + s.plima + ') for ' + forWhat + '.';
+    var b = document.createElement('div');
+    if (s.pok) b.textContent = 'OK. Largest span at this boom speed: ' + s.pmaxspan.toFixed(1) + ' mm.';
+    else { b.textContent = 'TOO FAST: START will be refused. Largest span at this boom speed: ' + s.pmaxspan.toFixed(1) + ' mm.'; b.className = 'pbad'; }
+    f.appendChild(a); f.appendChild(b);
+  }
+  var e = document.getElementById('perr');
+  var t;
+  if (s.pphase === 'positioning') t = 'Positioning the arm...';
+  else if (s.pphase === 'following' || s.pphase === 'settling') t = 'Largest tracking error so far: ' + s.perr.toFixed(2) + ' mm.';
+  else if (s.plasterr < 0) t = 'Largest tracking error: no profile run yet.';
+  else t = 'Last run: largest tracking error ' + s.plasterr.toFixed(2) + ' mm' +
+    (s.plastend >= 0 ? ', ' + s.plastend.toFixed(2) + ' mm from the end radius when the boom stopped' : '') + '.';
+  if (s.poutcome && s.pphase === 'idle') t += ' ' + s.poutcome.charAt(0).toUpperCase() + s.poutcome.slice(1) + '.';
+  e.textContent = t;
+}
+po.addEventListener('pointerdown', function () { draggingPO = true; });
+po.addEventListener('input', function () { draggingPO = true; pov.textContent = po.value; });
+po.addEventListener('change', function () {
+  fetch('/profile?outer=' + po.value).then(function () { draggingPO = false; poll(); }, function () { draggingPO = false; });
+});
+pin.addEventListener('pointerdown', function () { draggingPI = true; });
+pin.addEventListener('input', function () { draggingPI = true; piv.textContent = pin.value; });
+pin.addEventListener('change', function () {
+  fetch('/profile?inner=' + pin.value).then(function () { draggingPI = false; poll(); }, function () { draggingPI = false; });
 });
 function loadVersions() {
   fetch('/version').then(function (r) { return r.text(); })
