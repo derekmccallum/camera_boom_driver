@@ -1,7 +1,9 @@
-// config.h - pins and tunables for sketch 13 (sketch 12 plus a second axis: a carriage that slides
-// along the boom arm and changes the camera's distance from the pole).
-// UNTESTED on hardware. The arc axis settings are sketch 12's, unchanged. Every CARRIAGE_ value is
-// marked calculated, assumed or measured: nothing for the carriage is measured yet.
+// config.h - pins and tunables for sketch 14 (sketch 13: arc axis plus a carriage that slides along
+// the boom arm and changes the camera's distance from the pole; plus the "Radius profile", in which the
+// carriage follows a curve during a boom RUN move, see "Radius profile" below).
+// UNTESTED on hardware. Everything except the PROFILE_ / CARRIAGE_FOLLOW_ values is sketch 13's,
+// unchanged. Every CARRIAGE_ value is marked calculated, assumed or measured: nothing for the carriage
+// is measured yet.
 // Network name and passwords live in secrets.h (gitignored).
 #pragma once
 #include <stdint.h>
@@ -333,6 +335,43 @@ constexpr float CARRIAGE_LEAVE_MAX_MM = 10.0f;
 // At an unexpected sensor trip the position is re-zeroed to the sensor's known position if it
 // differs by more than this (smaller errors are only logged). About 50 steps, as on the arc.
 constexpr float CARRIAGE_ERROR_REZERO_MM = 0.6f;
+
+// ================= Radius profile (sketch 14): the carriage follows a boom RUN move =================
+// During a boom RUN move (START) the carriage follows a smooth curve of the BOOM's progress p (0 to 1 =
+// fraction of the RUN move's distance done, from the boom's actual step position), so the speed, ramp
+// and handheld feel settings cannot put the two axes out of step. Formulas and checks: profile.h
+// (host-tested by tools/profile_sim). The profile needs both axes (PROFILE_ENABLED). The mode and the
+// two radii are set on the page and are NOT persisted (default Off). Every value below is a FIRST GUESS.
+#define PROFILE_ENABLED (ENABLE_ARC_AXIS && ENABLE_CARRIAGE_AXIS)
+
+// The carriage moves only between these fractions of the boom move: before START_FRAC it holds the
+// start radius, after END_FRAC it holds the end radius, so the arm has settled before the boom stops.
+constexpr float PROFILE_START_FRAC = 0.10f;
+constexpr float PROFILE_END_FRAC   = 0.90f;
+// Outer must be at least this far above Inner (mm).
+constexpr float PROFILE_MIN_SPAN_MM = 5.0f;
+// How often loop() updates the carriage target while following (ms).
+constexpr uint32_t PROFILE_UPDATE_MS = 20;
+// START is refused unless the profile's peak carriage speed and acceleration stay within this fraction
+// of CARRIAGE_SPEED_MAX and CARRIAGE_FOLLOW_ACCEL_MAX. The rest is headroom for the error correction.
+constexpr float PROFILE_SPEED_MARGIN = 0.8f;
+// Acceleration of the carriage while it follows (mm/s^2). Set once when the follow begins and never
+// changed during it. FIRST GUESS, chosen to be gentle, not to use the motor's torque: 200 mm/s^2 is
+// about 0.02 g, only a little above a normal carriage move at full speed (80 mm/s / 0.5 s = 160 mm/s^2),
+// while the 17HS4023 at 500 mA on the 20-tooth pulley could push a 1 kg (guessed) carriage roughly
+// 50 times harder. The limit that matters is the drop arm and camera swinging like a pendulum when the
+// carriage speeds up or slows down. Raise it in steps only while watching camera footage.
+constexpr float CARRIAGE_FOLLOW_ACCEL_MAX = 200.0f;
+// Following (see profile.h, followCommand). FIRST GUESSES, check the tracking error on the bench:
+// speed command = profile slope (feed-forward) + GAIN x position error, clamped to MIN..CARRIAGE_SPEED_MAX.
+constexpr float PROFILE_TRACK_GAIN_PER_S   = 3.0f;    // 1 mm behind = 3 mm/s faster
+constexpr float PROFILE_FOLLOW_MIN_MMPS    = 0.5f;    // below this the target is the profile point itself
+// The moveTo() target is put this many braking distances (speed^2 / (2 accel)) beyond the profile point,
+// so the speed command, not the target, sets the pace. 1.5 = 50 % more than the braking distance.
+constexpr float PROFILE_LEAD_BRAKING_FACTOR = 1.5f;
+// Outer / Inner after boot (mm from the IN sensor). Clamped to the measured working range at use.
+constexpr float PROFILE_OUTER_DEFAULT_MM = 100.0f;
+constexpr float PROFILE_INNER_DEFAULT_MM = 50.0f;
 
 // ================= TMC2209 DIAG fault inputs (both drivers). NOTHING IS WIRED YET =================
 // Each Adafruit TMC2209 (ADA6121) DIAG output goes to its own ESP32 input. The module documentation

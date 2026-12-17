@@ -3,3 +3,4 @@ secrets.h
 build/
 tools/shake_sim/shake_sim
 tools/carriage_sim/carriage_sim
+tools/profile_sim/profile_sim
