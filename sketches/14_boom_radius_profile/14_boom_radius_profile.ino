@@ -1,4 +1,29 @@
-// 13_boom_radius
+// 14_boom_radius_profile
+// Sketch 13 (below, unchanged in behaviour) PLUS a "Radius profile": during a boom RUN move (START)
+// the carriage moves AT THE SAME TIME, following a smooth curve of the boom's progress p (0..1 =
+// fraction of the RUN move's distance done, from the boom's actual step position). Section "Radius
+// profile" below; the maths is in profile.h (host-tested by tools/profile_sim).
+//   - Page block "Radius profile" (under the carriage section): modes Off / In then back out / Start
+//     out, go in / Start in, go out, and Outer / Inner sliders (mm from the IN sensor). Not persisted,
+//     default Off. /profile?mode=N, /profile?outer=MM, /profile?inner=MM. Serial 'p' = next mode,
+//     'q' = profile Off.
+//   - START with a mode other than Off: refused unless the carriage is calibrated and at rest, and
+//     unless the profile's peak carriage speed and acceleration fit the limits at this boom speed
+//     (the message gives the largest span that would fit). Then the carriage first moves to the
+//     start radius ("positioning arm"), and only then does the boom start.
+//   - Following: every PROFILE_UPDATE_MS loop() reads the boom position, computes the carriage target
+//     and sends moveTo() with a feed-forward speed (profile.h, followCommand). The acceleration is set
+//     once when the follow begins and never changed during it. The largest tracking error is recorded.
+//   - When the boom arrives, the carriage finishes at the end radius and parks (as in sketch 13).
+//     STOP: both axes decelerate, the carriage parks where it stopped. A carriage fault or carriage
+//     sensor trip during the profile stops only the carriage; the boom finishes its move without it.
+//   - The profile is the only case where both axes move together; it ignores CONCURRENT_AXES_ALLOWED.
+//     Manual carriage commands stay refused while the boom moves, as in sketch 13.
+//   - With the profile Off, the sketch behaves as sketch 13. Needs both axes (PROFILE_ENABLED in
+//     config.h): with either axis switched off the profile code is not compiled and the page hides it.
+// STATUS: UNTESTED on hardware.
+//
+// Sketch 13's description, still true:
 // Sketch 12 (arc axis: ramp slider, handheld feel presets, OTA, web UI) PLUS a second motor
 // axis: a CARRIAGE (gantry) that slides along the boom arm on a GT2 belt. The drop arm and
 // camera hang from the carriage, so moving it changes the camera's distance (radius) from
@@ -121,6 +146,7 @@
 #include "shake.h"
 #include "carriage.h"
 #include "diag.h"
+#include "profile.h"
 #include "secrets.h"
 
 // OTA web update credentials (/update) live in secrets.h (gitignored; placeholders
@@ -185,8 +211,13 @@ static const char *CSTATE_NAMES[] = {
 };
 static_assert(sizeof(CSTATE_NAMES) / sizeof(CSTATE_NAMES[0]) == (size_t)C_FAULT + 1,
               "CSTATE_NAMES must list every CState in order");
-enum CPurpose { CP_NONE, CP_BACKOFF, CP_GOTO };
-static const char *CPURPOSE_NAMES[] = { "none", "backoff", "goto" };
+// CP_PREPOS and CP_FOLLOW are the radius profile's (sketch 14): the move to the start radius before the
+// boom starts, and following the boom.
+enum CPurpose { CP_NONE, CP_BACKOFF, CP_GOTO, CP_PREPOS, CP_FOLLOW };
+static const char *CPURPOSE_NAMES[] = { "none", "backoff", "goto", "prepos", "follow" };
+// Radius profile phase (sketch 14). idle = no profile run under way.
+enum PPhase { PP_IDLE, PP_POSITIONING, PP_FOLLOWING, PP_SETTLING };
+static const char *PPHASE_NAMES[] = { "idle", "positioning", "following", "settling" };
 enum CAfterStop { CAS_NONE, CAS_OUT_FOUND, CAS_IN_FOUND, CAS_TRIP };
 enum CDir { C_TOWARD_IN, C_TOWARD_OUT };
 
@@ -278,6 +309,11 @@ static bool carriageMoving();       // the carriage is calibrating, moving, stop
 static bool carriageBlocksArc();    // the arc must not start a RUN or HOME move now
 // DIAG hook used by the carriage code (defined in the DIAG section, after the carriage section).
 static bool cDiagAllowsCalibrate(); // false (and the refusal shown) while a carriage DIAG fault is still reported
+#if PROFILE_ENABLED
+// Radius profile hooks used by doStart() (defined in the radius profile section, after the DIAG section).
+static bool profileWanted();        // a profile mode other than Off is chosen
+static void profileRequestStart();  // START with the profile: checks, then positions the arm, then starts the boom
+#endif
 
 static Dir opposite(Dir d) { return d == TOWARD_HOME ? AWAY_FROM_HOME : TOWARD_HOME; }
 static Limit &limitFor(Dir d) { return d == TOWARD_HOME ? homeLimit : farLimit; }
@@ -369,6 +405,10 @@ static void printHelp() {
   Serial.println("  d  hard stop and disable BOTH motors (reset the board to restart)");
   Serial.println("  c  Calibrate radius: switch the carriage on and seek both its sensors (same as the page button)");
   Serial.println("  i  carriage to the IN end   m  carriage to the middle   o  carriage to the OUT end");
+#if PROFILE_ENABLED
+  Serial.println("  p  radius profile: next mode (Off -> In then back out -> Start out, go in -> Start in, go out -> Off)");
+  Serial.println("  q  radius profile: Off");
+#endif
   Serial.println("  ?  state, position, sensors and driver diagnostics");
 }
 
@@ -899,6 +939,12 @@ static void doStart() {
   }
   if (isStationaryState()) {
     notice = "";
+#if PROFILE_ENABLED
+    if (profileWanted()) {   // sketch 14: never taken with the profile Off
+      profileRequestStart(); // checks, positions the arm, then starts this same run leg
+      return;
+    }
+#endif
     startRunLeg(runDir);   // one leg in the current direction, then wait at the end
   }
   // Any other state (including a run already under way): START means nothing and
@@ -992,11 +1038,13 @@ bool cHaltForced = false;            // a sensor tripped during the STOP deceler
 bool cPendingCalibrate = false;
 int32_t cPendingTarget = 0;
 uint32_t cPendingHz = 0;
+CPurpose cPendingPurpose = CP_GOTO;  // CP_GOTO, or CP_PREPOS (set by the radius profile after cEnableThen())
 unsigned long cMoveStartMs = 0;
 unsigned long cStopStartMs = 0;
 unsigned long cHaltStartMs = 0;
 unsigned long cEnableStartMs = 0;
 unsigned long cHoldStartMs = 0;
+bool cPreposArrived = false;         // radius profile: the move to the start radius has just arrived (cArrived)
 
 static CDir cOpposite(CDir d) { return d == C_TOWARD_IN ? C_TOWARD_OUT : C_TOWARD_IN; }
 static Limit &cLimitFor(CDir d) { return d == C_TOWARD_IN ? inLimit : outLimit; }
@@ -1169,6 +1217,7 @@ static void cEnableThen(bool calibrate, int32_t target, uint32_t hz) {
   cPendingCalibrate = calibrate;
   cPendingTarget = target;
   cPendingHz = hz;
+  cPendingPurpose = CP_GOTO;
   cMotorOn();
   cEnableStartMs = millis();
   cState = C_ENABLING;
@@ -1241,7 +1290,7 @@ static void cStartCalibration() {
 // C_ENABLING has waited CARRIAGE_ENABLE_SETTLE_MS: send the first step pulses now.
 static void cAfterEnable() {
   if (cPendingCalibrate) cStartCalibration();
-  else cStartGoto(cPendingTarget, cPendingHz, CP_GOTO);
+  else cStartGoto(cPendingTarget, cPendingHz, cPendingPurpose);   // CP_GOTO unless the radius profile set CP_PREPOS
 }
 
 // A sensor tripped: stop abruptly, then handle it once the queue drains.
@@ -1327,6 +1376,10 @@ static void cArrived() {
     case CP_GOTO:
       cEnterHold();
       break;
+    case CP_PREPOS:   // radius profile: at the start radius. Hold (motor on); profileLoop() starts the boom
+      cEnterHold();
+      cPreposArrived = true;
+      break;
     default:
       cFault("internal error: the carriage arrived with no purpose");
       break;
@@ -1361,6 +1414,10 @@ static void cCheckMotion() {
     }
     return;
   }
+
+  // Radius profile: the carriage is at rest between targets now and then (before p0, at a reversal);
+  // that is not an arrival. profileLoop() ends the follow.
+  if (cPurpose == CP_FOLLOW) return;
 
   if (cMoveFinished()) {
     switch (cState) {
@@ -1927,12 +1984,340 @@ static int diagJson(char *buf, size_t n) {
            PIN_DIAG_CARRIAGE, digitalRead(PIN_DIAG_CARRIAGE) == HIGH ? 1 : 0, diagSeenHigh[1] ? 1 : 0);
 }
 
+// ======================= Radius profile (sketch 14) =======================
+// The carriage follows a curve of the boom's progress during a boom RUN move (profile.h has the maths).
+// profileLoop() runs after arcLoop() and carriageLoop() on every loop() pass and is the only code that
+// starts a boom RUN on the profile's behalf. It never blocks.
+//   START (doStart, mode not Off) -> profileRequestStart(): checks, then a carriage move to the start
+//       radius (CP_PREPOS; from PARKED via C_ENABLING)                          phase POSITIONING
+//   the carriage arrives (cArrived sets cPreposArrived) -> checks again, startRunLeg(), the carriage
+//       switches to CP_FOLLOW (C_MOVING, follow acceleration)                   phase FOLLOWING
+//   every PROFILE_UPDATE_MS: boom position -> p -> profile point -> moveTo() with a feed-forward speed
+//   the boom arrives (S_READY) -> moveTo(end radius) as a normal CP_GOTO move   phase SETTLING
+//       -> cArrived -> HOLDING -> PARKED (sketch 13)                            phase IDLE
+// Anything else ends the run: the boom stops or leaves the RUN (the carriage decelerates and parks),
+// or the carriage stops (STOP, sensor trip, fault: the boom carries on without the profile).
+// Why moveTo() and not speed control (runForward/runBackward): every target sent is a POSITION inside
+// Inner..Outer, so if loop() ever stalled the carriage would stop at most at the band edge, never at a
+// sensor. The target is put beyond the braking distance at the commanded speed, so the speed command
+// (feed-forward from the profile's slope x the boom's speed, plus a correction for the position error)
+// sets the pace and the carriage does not stop-and-go between ticks. FastAccelStepper 2.0.1 re-plans a
+// running move on each moveTo() and reverses (decelerate, then back) if the new target is behind
+// (RampControl.cpp, RAMP_STATE_REVERSE). Only the speed is changed during the follow, never the
+// acceleration (repo rule, sketches 11/12): it is set once, to CARRIAGE_FOLLOW_ACCEL_MAX, at the start.
+#if PROFILE_ENABLED
+
+static const char PROFILE_NOTICE_CAL[] = "Radius profile: press Calibrate radius first, or set the profile to Off";
+static const char PROFILE_NOTICE_BUSY[] = "Radius profile: the carriage is moving. Wait for it to park, or set the profile to Off";
+static const char PROFILE_NOTICE_RANGE[] = "Radius profile: the carriage working range is too short for the profile";
+
+// Settings from the page (not persisted). Radii in 1/100 mm from the IN sensor, as set (clamped to the
+// working range when it is known; clamped again at START).
+std::atomic<uint32_t> profileMode((uint32_t)profile::OFF);
+std::atomic<int32_t> profileOuterC((int32_t)(PROFILE_OUTER_DEFAULT_MM * 100.0f + 0.5f));
+std::atomic<int32_t> profileInnerC((int32_t)(PROFILE_INNER_DEFAULT_MM * 100.0f + 0.5f));
+
+volatile PPhase pPhase = PP_IDLE;
+// The run under way (written by loop() only; read by the web task for display).
+profile::Mode pRunMode = profile::OFF;
+float pRunOuter = 0.0f, pRunInner = 0.0f;
+int32_t pBoomStart = 0, pBoomTarget = 0;
+profile::Feasibility pRunFeas;
+uint32_t pLastTickMs = 0;
+volatile float pMaxErrMm = 0.0f;         // largest tracking error of the run under way
+volatile float pLastMaxErrMm = -1.0f;    // of the last run (-1 = none yet)
+volatile float pLastEndErrMm = -1.0f;    // carriage distance from the end radius when the boom stopped (-1 = n/a)
+const char *volatile pLastOutcome = "";  // always a string literal, no quotes
+// START refusals with numbers in them: two buffers, so the web task never reads one while it is written.
+char pNoticeBuf[2][320];
+int pNoticeIdx = 0;
+
+static profile::Mode profileModeNow() {
+  uint32_t m = profileMode.load();
+  return profile::validMode((long)m) ? (profile::Mode)m : profile::OFF;
+}
+static bool profileWanted() { return profileModeNow() != profile::OFF; }
+
+// The carriage working range in mm (only meaningful while calibrated).
+static float pRangeLo() { return carriage::stepsToMm(carriage::inPos()); }
+static float pRangeHi() { return carriage::stepsToMm(carriage::outPos(cTravelSteps)); }
+// Outer / Inner as they will be used: clamped to the working range (or as set, while not calibrated).
+static profile::Pair profilePairNow() {
+  float o = profileOuterC.load() / 100.0f, i = profileInnerC.load() / 100.0f;
+  if (!cCalibrated) return profile::Pair{ o, i, true };
+  return profile::clampPair(o, i, pRangeLo(), pRangeHi(), PROFILE_MIN_SPAN_MM);
+}
+
+static int32_t runTargetFor(Dir d) { return d == AWAY_FROM_HOME ? farPos() : homePos(); }   // as in startRunLeg()
+
+// Feasibility of the NEXT START from where the boom is now, with the current speed, ramp and preset.
+static profile::Feasibility profileFeasNext(profile::Mode m, float spanMm) {
+  int32_t pos = stepper->getCurrentPosition();
+  int32_t target = runTargetFor(runDir);
+  uint32_t hz = legSpeedHz.load(), rmp = rampTimeMs.load();
+  return profile::feasibilityCfg(m, spanMm, (float)absI(target - pos), (float)hz, (float)accelFor(hz, rmp),
+                                 shakeDepthNow(), (float)LEG_SPEED_MAX_HZ);
+}
+
+static void profileNotice(const char *fmt, float a, float b, float c, float d, float e, float f) {
+  int k = pNoticeIdx ^ 1;
+  snprintf(pNoticeBuf[k], sizeof(pNoticeBuf[k]), fmt, (double)a, (double)b, (double)c, (double)d, (double)e, (double)f);
+  pNoticeIdx = k;
+  notice = pNoticeBuf[k];
+  Serial.printf("START refused: %s\n", pNoticeBuf[k]);
+}
+static void profileRefuse(const char *why) {
+  notice = why;
+  Serial.printf("START refused: %s\n", why);
+}
+
+// Checks for a profile START (also repeated just before the boom starts). True = go.
+static bool profileChecks(profile::Mode m, profile::Pair &pair, profile::Feasibility &f) {
+  if (!cCalibrated) { profileRefuse(PROFILE_NOTICE_CAL); return false; }
+  if (cState != C_PARKED && cState != C_HOLDING) { profileRefuse(PROFILE_NOTICE_BUSY); return false; }
+  pair = profilePairNow();
+  if (!pair.ok) { profileRefuse(PROFILE_NOTICE_RANGE); return false; }
+  f = profileFeasNext(m, pair.outer - pair.inner);
+  if (!f.valid) {
+    profileRefuse("Radius profile: the boom is already at the end this START travels to. Press HOME, or set the profile to Off");
+    return false;
+  }
+  if (!f.ok) {
+    profileNotice("Radius profile refused: it needs %.0f mm/s and %.0f mm/s2 of the carriage, the limits are %.0f mm/s and "
+                  "%.0f mm/s2. At this boom speed the largest span is %.1f mm (now %.1f mm). Reduce the span or the boom "
+                  "speed, choose a calmer handheld feel, or set the profile to Off",
+                  f.needSpeedMmps, f.needAccelMmps2, f.limitSpeedMmps, f.limitAccelMmps2, f.maxSpanMm, pair.outer - pair.inner);
+    return false;
+  }
+  return true;
+}
+
+static void profileEnd(const char *outcome) {
+  if (pPhase == PP_FOLLOWING || pPhase == PP_SETTLING) pLastMaxErrMm = pMaxErrMm;
+  pLastOutcome = outcome;
+  pPhase = PP_IDLE;
+  cPreposArrived = false;
+  Serial.printf("RADIUS PROFILE: %s. Largest tracking error %.2f mm.\n", outcome, (double)pMaxErrMm);
+}
+
+// doStart() with a mode other than Off: the arc is calibrated, at rest (READY or HALTED) and not blocked by
+// the carriage. Check, then move the carriage to the start radius; profileLoop() starts the boom.
+static void profileRequestStart() {
+  profile::Mode m = profileModeNow();
+  profile::Pair pair;
+  profile::Feasibility f;
+  if (!profileChecks(m, pair, f)) return;
+  pRunMode = m;
+  pRunOuter = pair.outer;
+  pRunInner = pair.inner;
+  pRunFeas = f;
+  pMaxErrMm = 0.0f;
+  pLastEndErrMm = -1.0f;
+  cPreposArrived = false;
+  int32_t target = carriage::clampTarget(carriage::mmToSteps(profile::startRadius(m, pair.outer, pair.inner)), cTravelSteps);
+  uint32_t hz = carriage::speedHz((float)cSpeedMmps.load());
+  Serial.printf("RADIUS PROFILE: %s, Outer %.1f mm, Inner %.1f mm (from IN). Needs %.1f mm/s, %.0f mm/s2 (limits %.0f, %.0f); "
+                "T_active %.2f s. Positioning the arm at %.1f mm first.\n",
+                profile::MODE_NAMES[m], (double)pair.outer, (double)pair.inner, (double)f.needSpeedMmps,
+                (double)f.needAccelMmps2, (double)f.limitSpeedMmps, (double)f.limitAccelMmps2, (double)f.tActiveS,
+                (double)carriage::stepsToMm(target));
+  cNotice = "";
+  if (cState == C_PARKED) {
+    cEnableThen(false, target, hz);
+    cPendingPurpose = CP_PREPOS;
+  } else {   // C_HOLDING: the motor is still on
+    cStartGoto(target, hz, CP_PREPOS);
+  }
+  pPhase = PP_POSITIONING;
+}
+
+// The arm is at the start radius: check again (settings may have changed), then start the boom and the follow.
+static void profileStartBoom() {
+  if (!calibrated || !isStationaryState()) { profileEnd("not started: the boom is no longer at rest"); return; }
+  profile::Pair pair;
+  profile::Feasibility f;
+  if (!profileChecks(pRunMode, pair, f)) { profileEnd("not started: the checks failed after positioning (see the message)"); return; }
+  pRunFeas = f;   // the outer / inner snapshot from START is kept
+  pBoomStart = stepper->getCurrentPosition();
+  pBoomTarget = runTargetFor(runDir);
+  startRunLeg(runDir);
+  if (state != S_MOVING) { profileEnd("not started: the boom move was rejected"); return; }
+  // The carriage is in C_HOLDING with its motor on and at rest: set the follow acceleration now (never again
+  // during the follow), then follow.
+  stepper2->setAcceleration((int32_t)(CARRIAGE_FOLLOW_ACCEL_MAX * CARRIAGE_STEPS_PER_MM));
+  stepper2->setSpeedInHz(carriage::speedHz(PROFILE_FOLLOW_MIN_MMPS));
+  cBeginLeg(pRunMode == profile::IN_OUT ? C_TOWARD_OUT : C_TOWARD_IN);   // the first way it will move
+  cPurpose = CP_FOLLOW;
+  cMoveStartMs = millis();
+  cState = C_MOVING;
+  pMaxErrMm = 0.0f;
+  pLastTickMs = millis() - PROFILE_UPDATE_MS;   // first update on this pass
+  pPhase = PP_FOLLOWING;
+  Serial.printf("RADIUS PROFILE: following, boom %ld -> %ld steps, carriage active from %.0f %% to %.0f %% of the move.\n",
+                (long)pBoomStart, (long)pBoomTarget, PROFILE_START_FRAC * 100.0, PROFILE_END_FRAC * 100.0);
+}
+
+// One follow update.
+static void profileFollowTick() {
+  int32_t bpos = stepper->getCurrentPosition();
+  float p = profile::progress(bpos, pBoomStart, pBoomTarget);
+  float rDes = profile::radiusAt(pRunMode, pRunOuter, pRunInner, p);
+  float dist = (float)(pBoomTarget - pBoomStart);
+  float boomHz = (float)stepper->getCurrentSpeedInMilliHz(false) / 1000.0f;   // signed, from the ramp generator
+  float dpdt = dist != 0.0f ? boomHz / dist : 0.0f;
+  float vff = profile::slopeAt(pRunMode, pRunOuter, pRunInner, p) * dpdt;
+  int32_t cpos = stepper2->getCurrentPosition();
+  float posMm = carriage::stepsToMm(cpos);
+  float err = fabsf(rDes - posMm);
+  if (err > pMaxErrMm) pMaxErrMm = err;
+  profile::FollowCmd c = profile::followCommand(rDes, vff, posMm, pRunInner, pRunOuter, PROFILE_TRACK_GAIN_PER_S,
+                                                PROFILE_FOLLOW_MIN_MMPS, (float)CARRIAGE_SPEED_MAX,
+                                                CARRIAGE_FOLLOW_ACCEL_MAX, PROFILE_LEAD_BRAKING_FACTOR);
+  int32_t target = carriage::clampTarget(carriage::mmToSteps(c.targetMm), cTravelSteps);
+  if (target != cpos) {
+    CDir d = target > cpos ? C_TOWARD_OUT : C_TOWARD_IN;
+    if (d != cMoveDir) cBeginLeg(d);   // the sensor checks follow the direction of travel
+  }
+  stepper2->setSpeedInHz(carriage::speedHz(c.speedMmps));   // speed only: the acceleration is never changed here
+  if (stepper2->moveTo(target) != MOVE_OK) {
+    cFault("carriage moveTo() was rejected by FastAccelStepper during the radius profile");
+  }
+}
+
+// The boom has arrived: send the carriage to the end radius as a normal move, then it holds and parks.
+static void profileSettle() {
+  float endR = profile::endRadius(pRunMode, pRunOuter, pRunInner);
+  int32_t cpos = stepper2->getCurrentPosition();
+  pLastEndErrMm = fabsf(endR - carriage::stepsToMm(cpos));
+  int32_t target = carriage::clampTarget(carriage::mmToSteps(endR), cTravelSteps);
+  if (target != cpos) cBeginLeg(target > cpos ? C_TOWARD_OUT : C_TOWARD_IN);
+  stepper2->setSpeedInHz(carriage::speedHz((float)cSpeedMmps.load()));   // speed only (acceleration unchanged)
+  if (stepper2->moveTo(target) != MOVE_OK) {
+    cFault("carriage moveTo() was rejected by FastAccelStepper at the end of the radius profile");
+    return;
+  }
+  cMoveStartMs = millis();
+  cPurpose = CP_GOTO;   // cCheckMotion() -> cArrived() -> HOLDING -> PARKED, as in sketch 13
+  pPhase = PP_SETTLING;
+  Serial.printf("RADIUS PROFILE: the boom has arrived; the carriage was %.2f mm from the end radius %.1f mm. Settling.\n",
+                (double)pLastEndErrMm, (double)endR);
+}
+
+// Why the carriage left the follow (it is no longer C_MOVING with CP_FOLLOW).
+static const char *profileCarriageStopReason() {
+  switch (cState) {
+    case C_FAULT:    return "ended: carriage fault (the boom finished without the profile)";
+    case C_STOPPING: return "ended: a carriage sensor tripped (the boom finished without the profile)";
+    case C_HALTING:  return "ended: STOP (the carriage parks where it stopped)";
+    case C_IDLE:     return "ended: STOP and DISABLE or RESET";
+    case C_STOPPED:  return "ended: hard stop from serial";
+    default:         return "ended: the carriage stopped following";
+  }
+}
+
+static void profileLoop() {
+  switch (pPhase) {
+    case PP_POSITIONING:
+      if (cPreposArrived && cState == C_HOLDING) {
+        cPreposArrived = false;
+        profileStartBoom();
+      } else if (!(cState == C_ENABLING || (cState == C_MOVING && cPurpose == CP_PREPOS))) {
+        profileEnd(cState == C_HALTING || cState == C_PARKED ? "cancelled while positioning the arm (STOP)"
+                                                             : "cancelled while positioning the arm (carriage fault, trip or disable)");
+      }
+      break;
+
+    case PP_FOLLOWING:
+      if (!(cState == C_MOVING && cPurpose == CP_FOLLOW)) {   // STOP, trip or fault: the boom carries on
+        profileEnd(profileCarriageStopReason());
+        break;
+      }
+      if (!(state == S_MOVING && purpose == P_RUN)) {
+        if (state == S_READY) {
+          profileSettle();   // the boom arrived at the end of its RUN
+        } else {             // the boom stopped (STOP, sensor trip, HOME, fault): the carriage stops too
+          cBeginHalt();
+          profileEnd("ended: the boom stopped before the end of its move (the carriage parks where it stopped)");
+        }
+        break;
+      }
+      if (millis() - pLastTickMs >= PROFILE_UPDATE_MS) {
+        pLastTickMs = millis();
+        profileFollowTick();
+      }
+      break;
+
+    case PP_SETTLING:
+      if (cState == C_MOVING && cPurpose == CP_GOTO) break;   // still settling
+      profileEnd(cState == C_HOLDING || cState == C_PARKED ? "completed" : profileCarriageStopReason());
+      break;
+
+    default:
+      break;
+  }
+}
+
+// Status JSON fragment.
+static int profileJson(char *buf, size_t n) {
+  profile::Mode m = profileModeNow();
+  profile::Pair pair = profilePairNow();
+  PPhase ph = pPhase;
+  profile::Feasibility f;
+  bool haveF = false;
+  if (ph != PP_IDLE) { f = pRunFeas; haveF = true; }
+  else if (m != profile::OFF && cCalibrated && calibrated) { f = profileFeasNext(m, pair.outer - pair.inner); haveF = true; }
+  char names[100];
+  size_t nn = 0;
+  for (int i = 0; i < profile::MODE_COUNT; i++) {
+    nn += snprintf(names + nn, sizeof(names) - nn, "%s\"%s\"", i ? "," : "", profile::MODE_NAMES[i]);
+  }
+  bool cal = cCalibrated;
+  return snprintf(buf, n,
+           ",\"prof\":1,\"pmode\":%d,\"pmodes\":[%s],\"pouter\":%.1f,\"pinner\":%.1f,\"plo\":%.1f,\"phi\":%.1f,"
+           "\"pminspan\":%.1f,\"pphase\":\"%s\",\"pfv\":%d,\"pok\":%d,\"pneedv\":%.1f,\"plimv\":%.1f,\"pneeda\":%.0f,"
+           "\"plima\":%.0f,\"pmaxspan\":%.1f,\"prun\":%d,\"perr\":%.2f,\"plasterr\":%.2f,\"plastend\":%.2f,\"poutcome\":\"%s\"",
+           (int)m, names, (double)pair.outer, (double)pair.inner,
+           cal ? (double)pRangeLo() : 0.0, cal ? (double)pRangeHi() : (double)CARRIAGE_MAX_TRAVEL_MM,
+           (double)PROFILE_MIN_SPAN_MM, PPHASE_NAMES[ph],
+           haveF && f.valid ? 1 : 0, haveF && f.ok ? 1 : 0, haveF ? (double)f.needSpeedMmps : 0.0,
+           (double)(PROFILE_SPEED_MARGIN * CARRIAGE_SPEED_MAX), haveF ? (double)f.needAccelMmps2 : 0.0,
+           (double)(PROFILE_SPEED_MARGIN * CARRIAGE_FOLLOW_ACCEL_MAX), haveF ? (double)(f.maxSpanMm > 9999.0f ? 9999.0f : f.maxSpanMm) : 0.0,
+           ph != PP_IDLE ? 1 : 0, (double)pMaxErrMm, (double)pLastMaxErrMm, (double)pLastEndErrMm, (const char *)pLastOutcome);
+}
+
+static void printProfileStatus() {
+  profile::Mode m = profileModeNow();
+  profile::Pair pair = profilePairNow();
+  Serial.println();
+  Serial.printf("RADIUS PROFILE: mode %s (%d)  Outer %.1f mm  Inner %.1f mm (from IN%s)  phase %s\n",
+                profile::MODE_NAMES[m], (int)m, (double)pair.outer, (double)pair.inner,
+                cCalibrated ? ", clamped to the working range" : ", carriage not calibrated", PPHASE_NAMES[pPhase]);
+  if (m != profile::OFF && cCalibrated && calibrated && pPhase == PP_IDLE) {
+    profile::Feasibility f = profileFeasNext(m, pair.outer - pair.inner);
+    Serial.printf("  next START: needs %.1f mm/s (limit %.0f) and %.0f mm/s2 (limit %.0f), T_active %.2f s, boom acceleration in the window: %s -> %s, largest span %.1f mm\n",
+                  (double)f.needSpeedMmps, (double)f.limitSpeedMmps, (double)f.needAccelMmps2, (double)f.limitAccelMmps2,
+                  (double)f.tActiveS, f.boomAccelInWindow ? "yes" : "no", !f.valid ? "no move" : (f.ok ? "OK" : "REFUSED"),
+                  (double)f.maxSpanMm);
+  }
+  Serial.printf("  tracking error: this run %.2f mm; last run %.2f mm (-1 = none), %.2f mm from the end radius when the boom stopped (-1 = n/a); outcome: %s\n",
+                (double)pMaxErrMm, (double)pLastMaxErrMm, (double)pLastEndErrMm, (const char *)pLastOutcome);
+}
+
+// Serial 'p' (next mode) and 'q' (Off). The mode applies at the next START.
+static void profileSerialMode(bool off) {
+  uint32_t m = off ? 0 : (profileModeNow() + 1) % profile::MODE_COUNT;
+  profileMode.store(m);
+  Serial.printf("Radius profile: %s (applies at the next START)\n", profile::MODE_NAMES[m]);
+}
+
+#endif  // PROFILE_ENABLED
+
 // ---- Web ----
 
 const char PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Boom (13)</title>
+<title>Boom (14)</title>
 <style>
   body { font-family: sans-serif; text-align: center; margin: 1.5em; }
   button { border: 0; border-radius: 0.3em; color: #fff; background: #888; }
@@ -1973,7 +2358,7 @@ const char PAGE[] PROGMEM = R"rawliteral(
   .dfault { color: #b71c1c; font-weight: bold; }
   #ver { color: #777; font-size: 0.8em; line-height: 1.5; margin-top: 2em; white-space: pre-line; }
 </style></head><body>
-<h1>Boom (13)</h1>
+<h1>Boom (14)</h1>
 <div id="arcsec">
 <div id="msg">Connecting...</div>
 <button id="go" disabled>...</button>
@@ -2349,7 +2734,7 @@ static void sendStatus() {
     nn += snprintf(shakeNames + nn, sizeof(shakeNames) - nn, "%s\"%s\"", i ? "," : "", SHAKE_PRESET_NAMES[i]);
     np += snprintf(shakePcts + np, sizeof(shakePcts) - np, "%s%.1f", i ? "," : "", (double)(SHAKE_PRESET_DEPTH[i] * 100.0f));
   }
-  char buf[3200];
+  char buf[4000];   // sketch 14: was 3200 (the radius profile fields were added)
   int len = snprintf(buf, sizeof(buf),
            "{\"state\":\"%s\",\"purpose\":\"%s\",\"cal\":%d,\"pos\":%ld,\"travel\":%ld,\"span\":%ld,"
            "\"speed\":%lu,\"min\":%lu,\"max\":%lu,\"spd\":%.2f,\"sweep\":%.0f,"
@@ -2375,6 +2760,14 @@ static void sendStatus() {
     int more = diagJson(buf + len, sizeof(buf) - len);   // both drivers' DIAG, always present
     if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
   }
+  if (len > 0 && (size_t)len < sizeof(buf)) {   // sketch 14: the radius profile ("prof":0 when it is not compiled)
+#if PROFILE_ENABLED
+    int more = profileJson(buf + len, sizeof(buf) - len);
+#else
+    int more = snprintf(buf + len, sizeof(buf) - len, ",\"prof\":0");
+#endif
+    if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
+  }
   if (len > 0 && (size_t)len < sizeof(buf) - 1) {
     buf[len++] = '}';
     buf[len] = '\0';
@@ -2395,7 +2788,7 @@ static void handleRoot()  { server.send_P(200, "text/html", PAGE); }
 // The ESP32 core and TMCStepper versions come from the libraries' own macros.
 // ElegantOTA and FastAccelStepper define no version macro: these two strings are
 // typed by hand, so update them when the installed library changes.
-constexpr char SKETCH_NUMBER[]          = "13";
+constexpr char SKETCH_NUMBER[]          = "14";
 constexpr char ELEGANTOTA_VERSION_STR[] = "4.0.0";
 constexpr char FASTACCEL_VERSION_STR[]  = "2.0.1";
 
@@ -2505,6 +2898,52 @@ static void handleShake() {
   shakeLevel.store((uint32_t)level);
   sendStatus();
 }
+
+#if PROFILE_ENABLED
+// /profile?mode=N (0 Off, 1 In then back out, 2 Start out go in, 3 Start in go out), /profile?outer=MM,
+// /profile?inner=MM (mm from the IN sensor). Any combination in one request; all are validated first and
+// nothing is changed if one is bad (HTTP 400). Applies at the next START, never to a run under way.
+// Outer and Inner are clamped to the working range (when it is known) with Inner at least
+// PROFILE_MIN_SPAN_MM below Outer: setting one pushes the other if needed.
+static void handleProfile() {
+  bool hasMode = server.hasArg("mode"), hasOuter = server.hasArg("outer"), hasInner = server.hasArg("inner");
+  if (!hasMode && !hasOuter && !hasInner) {
+    server.send(400, "text/plain", "missing mode, outer or inner");
+    return;
+  }
+  long mode = 0;
+  double outer = 0.0, inner = 0.0;
+  if (hasMode && !carriage::parseIntInRange(server.arg("mode").c_str(), 0, profile::MODE_COUNT - 1, mode)) {
+    server.send(400, "text/plain", "bad mode: a whole number from 0 to 3");
+    return;
+  }
+  if (hasOuter && !carriage::parsePositionMm(server.arg("outer").c_str(), outer)) {
+    server.send(400, "text/plain", "bad outer: a number in mm from 0 to the carriage travel limit");
+    return;
+  }
+  if (hasInner && !carriage::parsePositionMm(server.arg("inner").c_str(), inner)) {
+    server.send(400, "text/plain", "bad inner: a number in mm from 0 to the carriage travel limit");
+    return;
+  }
+  if (hasMode) profileMode.store((uint32_t)mode);
+  float lo = 0.0f, hi = CARRIAGE_MAX_TRAVEL_MM;
+  if (cCalibrated) { lo = pRangeLo(); hi = pRangeHi(); }
+  float o = profileOuterC.load() / 100.0f, i = profileInnerC.load() / 100.0f;
+  if (hasOuter) {
+    profile::Pair p = profile::setOuter((float)outer, i, lo, hi, PROFILE_MIN_SPAN_MM);
+    o = p.outer; i = p.inner;
+  }
+  if (hasInner) {
+    profile::Pair p = profile::setInner((float)inner, o, lo, hi, PROFILE_MIN_SPAN_MM);
+    o = p.outer; i = p.inner;
+  }
+  if (hasOuter || hasInner) {
+    profileOuterC.store((int32_t)lroundf(o * 100.0f));
+    profileInnerC.store((int32_t)lroundf(i * 100.0f));
+  }
+  sendStatus();
+}
+#endif
 
 // ---- OTA ----
 
@@ -2667,6 +3106,9 @@ static void startAccessPoint() {
 static void printStatus() {
   if (ENABLE_ARC_AXIS) printArcStatus();
   if (ENABLE_CARRIAGE_AXIS) printCarriageStatus();
+#if PROFILE_ENABLED
+  printProfileStatus();
+#endif
   printDiagStatus();
 }
 
@@ -2686,6 +3128,10 @@ static void handleChar(char c) {
     case 'i': cMoveReq.store(C_REQ_IN); break;
     case 'm': cMoveReq.store(C_REQ_MID); break;
     case 'o': cMoveReq.store(C_REQ_OUT); break;
+#if PROFILE_ENABLED
+    case 'p': profileSerialMode(false); break;   // radius profile: next mode (applies at the next START)
+    case 'q': profileSerialMode(true); break;    // radius profile: Off
+#endif
     case '?': printStatus(); break;
     case '\r':
     case '\n':
@@ -2734,7 +3180,7 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println();
-  Serial.println("=== 13 boom radius (arc axis + carriage axis, web boom, ramp slider, handheld feel presets) ===");
+  Serial.println("=== 14 boom radius profile (arc axis + carriage axis, radius profile, web boom, ramp slider, handheld feel presets) ===");
 
   bool driverOk = true;
   if (ENABLE_ARC_AXIS) driverOk = configureDriver();
@@ -2797,6 +3243,17 @@ void setup() {
                 PIN_DIAG_ARC, digitalRead(PIN_DIAG_ARC) == HIGH ? "HIGH" : "LOW",
                 PIN_DIAG_CARRIAGE, digitalRead(PIN_DIAG_CARRIAGE) == HIGH ? "HIGH" : "LOW");
 
+#if PROFILE_ENABLED
+  Serial.println();
+  Serial.printf("Radius profile: Off after boot (not saved). Active from %.0f %% to %.0f %% of a RUN move, update every %lu ms, "
+                "limits %.0f %% of %lu mm/s and of %.0f mm/s2 (follow acceleration), min span %.0f mm. All first guesses.\n",
+                PROFILE_START_FRAC * 100.0, PROFILE_END_FRAC * 100.0, (unsigned long)PROFILE_UPDATE_MS,
+                PROFILE_SPEED_MARGIN * 100.0, (unsigned long)CARRIAGE_SPEED_MAX, (double)CARRIAGE_FOLLOW_ACCEL_MAX,
+                (double)PROFILE_MIN_SPAN_MM);
+#else
+  Serial.println("Radius profile: not compiled (it needs both ENABLE_ARC_AXIS and ENABLE_CARRIAGE_AXIS).");
+#endif
+
   // WiFi last, so the motor hardware is already safe while it connects.
   Serial.println();
   if (!startStation()) {
@@ -2829,6 +3286,9 @@ void setup() {
     server.on("/c/out", handleCarriageOut);
     server.on("/c/calibrate", handleCarriageCalibrate);
   }
+#if PROFILE_ENABLED
+  server.on("/profile", handleProfile);
+#endif
   if (otaCredentialsValid()) {
     // The guard must be added BEFORE ElegantOTA.begin(): it forwards to the
     // handlers registered after it.
@@ -2930,4 +3390,7 @@ void loop() {
 
   if (ENABLE_ARC_AXIS) arcLoop();
   if (ENABLE_CARRIAGE_AXIS) carriageLoop();
+#if PROFILE_ENABLED
+  profileLoop();   // sketch 14: does nothing unless a radius profile run is under way
+#endif
 }
