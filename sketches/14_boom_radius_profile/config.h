@@ -311,7 +311,11 @@ constexpr float RADIUS_AT_IN_END_MM = 0.0f;
 // ---- Carriage motion (mm/s). All FIRST GUESSES, untested ----
 constexpr float CARRIAGE_SEEK_SPEED_MMPS = 20.0f;   // calibration seek, and the first move off the IN sensor
 constexpr uint32_t CARRIAGE_SPEED_MIN     = 5;      // slider limits in mm/s
-constexpr uint32_t CARRIAGE_SPEED_MAX     = 80;
+// The user's choice (2026-12-18; was 80), NOT yet verified on the loaded carriage. The manual speed
+// slider's maximum follows it; the default and the seek speed are unchanged. With the 30-tooth pulley,
+// 200 mm/s is about 3.3 motor revolutions per second and about 10,700 steps/s (10,667).
+// The radius profile may use up to PROFILE_SPEED_MARGIN x this (160 mm/s).
+constexpr uint32_t CARRIAGE_SPEED_MAX     = 200;
 constexpr uint32_t CARRIAGE_SPEED_DEFAULT = 30;
 // Acceleration = speed / ramp time. Speed and acceleration are set when a move starts and never
 // changed during it (changing the acceleration mid-move can overshoot in FastAccelStepper).
@@ -361,13 +365,15 @@ constexpr uint32_t PROFILE_UPDATE_MS = 20;
 // of CARRIAGE_SPEED_MAX and CARRIAGE_FOLLOW_ACCEL_MAX. The rest is headroom for the error correction.
 constexpr float PROFILE_SPEED_MARGIN = 0.8f;
 // Acceleration of the carriage while it follows (mm/s^2). Set once when the follow begins and never
-// changed during it. FIRST GUESS, chosen to be gentle, not to use the motor's torque: 200 mm/s^2 is
-// about 0.02 g, only a little above a normal carriage move at full speed (80 mm/s / 0.5 s = 160 mm/s^2),
-// while the 17HS4023 at 500 mA on the 20-tooth pulley could push a 1 kg (guessed) carriage roughly
-// 70 times harder (my estimate, before friction). The limit that matters is the drop arm and camera
-// swinging like a pendulum when the carriage speeds up or slows down. Raise it in steps only while
-// watching camera footage.
-constexpr float CARRIAGE_FOLLOW_ACCEL_MAX = 200.0f;
+// changed during it. The user's choice (2026-12-18; was 200), NOT yet verified on the loaded carriage.
+// With PROFILE_SPEED_MARGIN 0.8 the profile may ask for up to 320 mm/s^2 (about 0.033 g). A normal
+// carriage move at full speed accelerates at 200 mm/s / 0.5 s = 400 mm/s^2 too. Torque: the 17HS4023
+// at 500 mA on the 30-tooth pulley could push a 1 kg (guessed) carriage roughly 23 times harder than
+// 400 mm/s^2 (my estimate, same method as before: about 9 N.cm, before friction and the fall of torque
+// with speed; it was about 70 times at 200 mm/s^2 on the 20-tooth pulley). The limit that matters is the
+// drop arm and camera swinging like a pendulum: the camera tilts by roughly acceleration / g, about
+// 2 degrees at 320 mm/s^2. Lower this if the camera sways on footage.
+constexpr float CARRIAGE_FOLLOW_ACCEL_MAX = 400.0f;
 // Following (see profile.h, followCommand). FIRST GUESSES, check the tracking error on the bench:
 // speed command = profile slope (feed-forward) + GAIN x position error, clamped to MIN..CARRIAGE_SPEED_MAX.
 constexpr float PROFILE_TRACK_GAIN_PER_S   = 3.0f;    // 1 mm behind = 3 mm/s faster

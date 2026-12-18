@@ -1,11 +1,13 @@
-// carriage_sim.cpp - host test for sketches/13_boom_radius/carriage.h (the carriage's pure maths).
+// carriage_sim.cpp - host test for sketches/14_boom_radius_profile/carriage.h (the carriage's pure maths).
+// The expected numbers are for sketch 14's 30-tooth pulley (53.333 steps/mm). Sketch 13's carriage.h is the
+// same file, but its config.h still has the 20-tooth pulley (80 steps/mm), so this test fails against it.
 // Checks conversions, clamping, speed and acceleration, move time and the web-parameter parsers
 // against the real config.h. The static_asserts in carriage.h already ran at compile time.
 // Also tests diag.h: the DIAG confirm / arm timing, when a DIAG pin is watched or bench-latched,
 // and the decoding of the GSTAT / DRV_STATUS flags.
 //
 // Build and run (from the repository root):
-//   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/13_boom_radius \
+//   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/14_boom_radius_profile \
 //       tools/carriage_sim/carriage_sim.cpp -o tools/carriage_sim/carriage_sim && tools/carriage_sim/carriage_sim
 // Exit status 0 = every check held.
 #include <cstdio>
@@ -21,27 +23,38 @@ static bool near(double a, double b, double tol) { return std::fabs(a - b) <= to
 int main() {
   using namespace carriage;
 
-  // Conversions: 80 steps/mm at the calculated mechanics.
-  CHECK(near(CARRIAGE_STEPS_PER_MM, 80.0, 1e-6));
+  // Conversions: 53.333 steps/mm at the calculated mechanics (30-tooth GT2, 2 mm pitch, 3200 steps/rev).
+  CHECK(CARRIAGE_PULLEY_TEETH == 30);
+  CHECK(near(CARRIAGE_MM_PER_REV, 60.0, 1e-6));
+  CHECK(near(CARRIAGE_STEPS_PER_MM, 3200.0 / 60.0, 1e-4));
   CHECK(mmToSteps(0.0f) == 0);
-  CHECK(mmToSteps(1.0f) == 80);
-  CHECK(mmToSteps(250.0f) == 20000);
-  CHECK(mmToSteps(-5.0f) == -400);
+  CHECK(mmToSteps(1.0f) == 53);          // 53.33 rounds down
+  CHECK(mmToSteps(0.5f) == 27);          // 26.67 rounds up
+  CHECK(mmToSteps(60.0f) == 3200);       // one motor revolution
+  CHECK(mmToSteps(3.0f) == 160);         // a whole number of steps every 3 mm
+  CHECK(mmToSteps(250.0f) == 13333);
+  CHECK(mmToSteps(-5.0f) == -267);
   CHECK(mmToSteps(0.0124f) == 1);
-  CHECK(near(stepsToMm(8000), 100.0, 1e-4));
+  CHECK(mmToSteps(0.009f) == 0);
+  CHECK(near(stepsToMm(8000), 150.0, 1e-4));
+  CHECK(near(stepsToMm(1), 0.01875, 1e-6));
+  // Rounding to the nearest step: never more than half a step (0.0094 mm) out.
+  for (float mm = -300.0f; mm <= 300.0f; mm += 0.037f) CHECK(std::fabs(stepsToMm(mmToSteps(mm)) - mm) <= 0.5 / CARRIAGE_STEPS_PER_MM + 1e-4);
   for (int32_t s = -30000; s <= 30000; s += 7) CHECK(std::abs(mmToSteps(stepsToMm(s)) - s) <= 1);
 
   // Radius: RADIUS_AT_IN_END_MM is 0 (TBD) so radius == position here; the round trip holds for any value.
   CHECK(near(radiusMm(50.0f), RADIUS_AT_IN_END_MM + 50.0, 1e-6));
   CHECK(near(positionForRadiusMm(radiusMm(123.4f)), 123.4, 1e-3));
 
-  // Speed and acceleration. Default 30 mm/s = 2400 Hz, ramp 0.5 s -> 4800 steps/s^2.
-  CHECK(speedHz(30.0f) == 2400);
-  CHECK(speedHz(CARRIAGE_SPEED_MAX) == 6400);
+  // Speed and acceleration. Default 30 mm/s = 1600 Hz, ramp 0.5 s -> 3200 steps/s^2.
+  CHECK(speedHz(30.0f) == 1600);
+  CHECK(CARRIAGE_SPEED_MAX == 200);
+  CHECK(speedHz(CARRIAGE_SPEED_MAX) == 10667);   // 200 mm/s = 3.33 motor rev/s
+  CHECK(speedHz(CARRIAGE_SEEK_SPEED_MMPS) == 1067);
   CHECK(speedHz(0.0f) == 1);
-  CHECK(accelFor(2400) == 4800);
+  CHECK(accelFor(1600) == 3200);
   CHECK(accelFor(0) == 1);
-  CHECK(near((double)accelFor(speedHz(80.0f)), 6400.0 / CARRIAGE_RAMP_TIME_S, 1.0));
+  CHECK(near((double)accelFor(speedHz(200.0f)), 10667.0 / CARRIAGE_RAMP_TIME_S, 1.0));
   CHECK(speedMmpsClamp(-10) == CARRIAGE_SPEED_MIN);
   CHECK(speedMmpsClamp(1000) == CARRIAGE_SPEED_MAX);
   CHECK(speedMmpsClamp(30) == 30);
@@ -55,15 +68,17 @@ int main() {
   // A move never takes less than the ideal d/v.
   for (float d = 10; d < 20000; d *= 1.7f) CHECK(moveSeconds(d, 2400) >= d / 2400.0f);
 
-  // Working range for a 250 mm travel (20000 steps): 400 .. 19600.
+  // Working range for a 250 mm travel (13333 steps): 267 .. 13066 (5 mm margins = 267 steps).
   int32_t travel = mmToSteps(250.0f);
-  CHECK(inPos() == 400);
-  CHECK(outPos(travel) == 19600);
-  CHECK(clampTarget(-100, travel) == 400);
-  CHECK(clampTarget(0, travel) == 400);
+  CHECK(inPos() == 267);
+  CHECK(outPos(travel) == 13066);
+  CHECK(clampTarget(-100, travel) == 267);
+  CHECK(clampTarget(0, travel) == 267);
   CHECK(clampTarget(10000, travel) == 10000);
-  CHECK(clampTarget(25000, travel) == 19600);
-  CHECK(midPos(travel) == 10000);
+  CHECK(clampTarget(25000, travel) == 13066);
+  CHECK(midPos(travel) == 6666);
+  CHECK(near(stepsToMm(inPos()), CARRIAGE_END_MARGIN_MM, 0.01));   // the margin still means 5 mm
+  CHECK(near(stepsToMm(mmToSteps(CARRIAGE_MAX_SEEK_MM)), CARRIAGE_MAX_SEEK_MM, 0.01));
   for (int32_t t = -1000; t < 30000; t += 13) {
     int32_t c = clampTarget(t, travel);
     CHECK(c >= inPos() && c <= outPos(travel));
@@ -94,13 +109,14 @@ int main() {
   CHECK(!parseNumber("-inf", d));
   CHECK(!parseNumber("1e99", d));
   CHECK(!parseNumber(nullptr, d));
-  CHECK(parseIntInRange("30", 5, 80, l) && l == 30);
-  CHECK(parseIntInRange("5", 5, 80, l) && l == 5);
-  CHECK(parseIntInRange("80", 5, 80, l) && l == 80);
-  CHECK(!parseIntInRange("4", 5, 80, l));
-  CHECK(!parseIntInRange("81", 5, 80, l));
-  CHECK(!parseIntInRange("30.5", 5, 80, l));
-  CHECK(!parseIntInRange("x", 5, 80, l));
+  const long SMIN = CARRIAGE_SPEED_MIN, SMAX = CARRIAGE_SPEED_MAX;   // the /c/speed range (5 to 200)
+  CHECK(parseIntInRange("30", SMIN, SMAX, l) && l == 30);
+  CHECK(parseIntInRange("5", SMIN, SMAX, l) && l == 5);
+  CHECK(parseIntInRange("200", SMIN, SMAX, l) && l == 200);
+  CHECK(!parseIntInRange("4", SMIN, SMAX, l));
+  CHECK(!parseIntInRange("201", SMIN, SMAX, l));
+  CHECK(!parseIntInRange("30.5", SMIN, SMAX, l));
+  CHECK(!parseIntInRange("x", SMIN, SMAX, l));
   CHECK(parsePositionMm("0", d) && d == 0.0);
   CHECK(parsePositionMm("125.25", d) && near(d, 125.25, 1e-9));
   CHECK(parsePositionMm("270", d));
