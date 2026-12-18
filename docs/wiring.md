@@ -30,6 +30,8 @@ STEP, DIR, EN and the UART pins below were TESTED with sketches 04 and 05 on the
 | Carriage driver UART TX (Serial1) | 23 | PLAN, through 1k to the same UART pin |
 | Carriage IN-end sensor | 36 | PLAN, input-only, no internal pull-up |
 | Carriage OUT-end sensor | 39 | PLAN, input-only, no internal pull-up |
+| Arc driver DIAG | 32 | WIRED (user, 2026-12-18): from the arc TMC2209's DIAG pin, with a 10k pull-down from GPIO 32 to GND at the ESP32 end. `ARC_DIAG_WIRED` true in sketch 14 |
+| Carriage driver DIAG | 33 | WIRED (user, 2026-12-18): from the carriage TMC2209's DIAG pin, with a 10k pull-down from GPIO 33 to GND at the ESP32 end. `CARRIAGE_DIAG_WIRED` true in sketch 14 |
 
 Avoid GPIO 0, 2, 12, 15 (boot strapping) for motor signals, GPIO 6-11 (flash), and ADC2 pins while WiFi is on. GPIO 34-39 are input-only.
 
@@ -97,6 +99,7 @@ Logic and power wiring:
 | STEP / DIR / EN | GPIO 25 / 26 / 27 (assumed unchanged) |
 | VDD | ESP32 3V3, not 5V (per Adafruit's guide; not re-confirmed) |
 | VM (motor +) and GND | 12 V supply via the planned fuse and e-stop; GND common with the ESP32 |
+| DIAG | GPIO 32, with a 10k pull-down from GPIO 32 to GND at the ESP32 end. WIRED (user, 2026-12-18) |
 
 From Adafruit's guide: 5 to 29 V motor supply, up to 2 A set by the pot (UART can override it), VDD 3 to 5 V, single-pin UART with auto-baud, SPRD jumper open = StealthChop, no heatsink included. The board has its own 22 uF capacitor; the 470 uF, 35 V capacitor is fitted across VM and GND (user-confirmed, visible in the photos). The optional DIAG output is not wired.
 
@@ -163,11 +166,11 @@ Wiring notes:
 - The sketch auto-starts 5 s after boot (send `s` to abort). It is unloaded-motor only at 740 mA. Keep a hand on the e-stop and a physical stop in place: an optical sensor that loses power or a wire that falls off reads "clear".
 - Both sensors blocked at once, or either sensor on a cable fault that makes it read blocked, ends in a fault and a disabled motor.
 
-## Second axis: carriage (PLAN, nothing wired yet)
+## Second axis: carriage (PLAN, except the DIAG wire)
 
-Sketch 13 adds a carriage (gantry) that slides along the boom arm on a GT2 belt; the drop arm and camera hang from it, so moving it changes the camera's distance (radius) from the pole. Everything in this section is a PLAN: the pins were chosen from the free ones, no wire is connected, and the motor, driver and sensors are not verified.
+Sketch 13 adds a carriage (gantry) that slides along the boom arm on a GT2 belt; the drop arm and camera hang from it, so moving it changes the camera's distance (radius) from the pole. Everything in this section is a PLAN (the pins were chosen from the free ones, and the motor, driver and sensors are not verified), except the carriage driver's DIAG wire to GPIO 33, which is WIRED (user, 2026-12-18; see the table below). The rest of the carriage wiring is not recorded as confirmed.
 
-Mechanics (from the user, 2026-12-14): Usongshine 17HS4023 NEMA 17 pancake motor (model read from its label, user 2026-12-15) with a 20-tooth GT2 pulley. Seller listings give 1.8 degrees, 0.7 A per phase, 4.0 ohm, 3.2 mH, 13 to 14 N.cm holding torque, 42 x 42 x 23 mm, 5 x 21 mm D shaft and about 130 to 140 g; one Usongshine listing also says 1.0 A and 3.5 ohm, so treat 0.7 A as the rating. None of these is measured. Both belt ends are fixed to the gantry; the belt runs along the boom around idlers at the far ends and the motor drives it from one end, so the gantry moves as far as the belt. 20 teeth x 2 mm = 40 mm per motor revolution, so 80 steps/mm at 16 microsteps (CALCULATED, to be calibrated). Travel is no more than 250 mm, set by two optical sensors. The load is light (a phone or DJI Pocket 3 on a drop arm, about 1 kg, a guess).
+Mechanics (from the user, 2026-12-14): Usongshine 17HS4023 NEMA 17 pancake motor (model read from its label, user 2026-12-15) with a **30-tooth GT2 pulley** (user, 2026-12-18; it was a 20-tooth pulley before). Seller listings give 1.8 degrees, 0.7 A per phase, 4.0 ohm, 3.2 mH, 13 to 14 N.cm holding torque, 42 x 42 x 23 mm, 5 x 21 mm D shaft and about 130 to 140 g; one Usongshine listing also says 1.0 A and 3.5 ohm, so treat 0.7 A as the rating. None of these is measured. Both belt ends are fixed to the gantry; the belt runs along the boom around idlers at the far ends and the motor drives it from one end, so the gantry moves as far as the belt. 30 teeth x 2 mm = 60 mm per motor revolution, so 3200 / 60 = 53.33 steps/mm at 16 microsteps (CALCULATED, to be calibrated; it was 40 mm and 80 steps/mm with the 20-tooth pulley). Sketch 14 uses 53.333; sketch 13 still uses 80 and must not be flashed on the carriage as now built until that is changed. For the same carriage force the motor now needs 1.5 times the torque; `CARRIAGE_RMS_CURRENT_MA` stays 500. Travel is no more than 250 mm, set by two optical sensors. The load is light (a phone or DJI Pocket 3 on a drop arm, about 1 kg, a guess).
 
 | Signal | ESP32 GPIO | Connect to |
 |---|---|---|
@@ -178,6 +181,9 @@ Mechanics (from the user, 2026-12-14): Usongshine 17HS4023 NEMA 17 pancake motor
 | UART TX (Serial1) | 23 | the same UART pin, through a 1k resistor |
 | IN-end sensor S | 36 | sensor nearest the pole (input-only, no internal pull-up) |
 | OUT-end sensor S | 39 | sensor farthest from the pole (input-only, no internal pull-up) |
+| DIAG | 33 | WIRED (user, 2026-12-18): second driver's DIAG pin to GPIO 33, 10k pull-down from GPIO 33 to GND at the ESP32 end |
+
+The arc driver's DIAG is WIRED the same way to GPIO 32 (user, 2026-12-18). DIAG is 3.3 V logic (each driver's VDD is on the ESP32's 3V3). The pull-downs make a disconnected wire read LOW (no fault); the ESP32's internal pull-downs on GPIO 32/33 are also switched on. Sketch 14 watches each pin only while that driver is enabled (from `DIAG_ARM_MS` after EN goes LOW): a HIGH lasting `DIAG_CONFIRM_US` is an arc fault (both motors off until reset) or a carriage-only fault. Not yet bench-tested: see [outstanding.md](outstanding.md).
 
 Pins already used by the arc axis and not available: 25, 26, 27, 16, 17, 34, 35 and the LED on 2.
 
