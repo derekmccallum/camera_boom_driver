@@ -354,9 +354,15 @@ constexpr float CARRIAGE_ERROR_REZERO_MM = 0.6f;
 #define PROFILE_ENABLED (ENABLE_ARC_AXIS && ENABLE_CARRIAGE_AXIS)
 
 // The carriage moves only between these fractions of the boom move: before START_FRAC it holds the
-// start radius, after END_FRAC it holds the end radius, so the arm has settled before the boom stops.
-constexpr float PROFILE_START_FRAC = 0.10f;
-constexpr float PROFILE_END_FRAC   = 0.90f;
+// start radius, after END_FRAC it holds the end radius. 0 and 1 (2026-12-18; was 0.10 and 0.90): the
+// curve spans the whole RUN move, so the arm starts and finishes with the boom. The curves are flat at
+// both ends and follow the boom's position, so the arm also slows with the boom's own ramps. The
+// feasibility check counts the boom's ramps inside the window (profile.h). Because of the tracking lag
+// the carriage may still have a few mm to go when the boom arrives: it then settles on the end radius
+// and parks, and START is refused until it has finished.
+// Rules (profile.h static_asserts): 0 <= START < END <= 1, END - START >= 0.2.
+constexpr float PROFILE_START_FRAC = 0.0f;
+constexpr float PROFILE_END_FRAC   = 1.0f;
 // Outer must be at least this far above Inner (mm).
 constexpr float PROFILE_MIN_SPAN_MM = 5.0f;
 // How often loop() updates the carriage target while following (ms).

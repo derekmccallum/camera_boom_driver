@@ -304,6 +304,10 @@ unsigned long haltStartMs = 0;
 static const char ARC_NOTICE_RESET_REFUSED[] = "RESET refused: the carriage is moving. Press STOP first.";
 static const char ARC_NOTICE_HOME_REFUSED[]  = "HOME refused: the carriage is moving. Press STOP or wait.";
 static const char ARC_NOTICE_START_REFUSED[] = "START refused: the carriage is moving. Press STOP or wait.";
+// Sketch 14: the boom has finished a RUN with the radius profile but the arm is still moving its last few mm
+// to the end radius (tracking lag). START waits for it whatever CONCURRENT_AXES_ALLOWED or the profile mode says.
+static const char ARC_NOTICE_START_ARM_FINISHING[] =
+    "START refused: the arm is still finishing the radius profile (moving to its end radius). Wait a moment, then press START again.";
 
 // Carriage hooks used by the arc code below (defined in the carriage section).
 static bool carriageMoving();       // the carriage is calibrating, moving, stopping or decelerating
@@ -314,6 +318,7 @@ static bool cDiagAllowsCalibrate(); // false (and the refusal shown) while a car
 // Radius profile hooks used by doStart() (defined in the radius profile section, after the DIAG section).
 static bool profileWanted();        // a profile mode other than Off is chosen
 static void profileRequestStart();  // START with the profile: checks, then positions the arm, then starts the boom
+static bool profileArmFinishing();  // the boom has arrived and the carriage is still settling on the end radius
 #endif
 
 static Dir opposite(Dir d) { return d == TOWARD_HOME ? AWAY_FROM_HOME : TOWARD_HOME; }
@@ -933,6 +938,13 @@ static void doStart() {
     Serial.println("START ignored: boundaries not known yet. Use RESET.");
     return;
   }
+#if PROFILE_ENABLED
+  if (profileArmFinishing()) {
+    notice = ARC_NOTICE_START_ARM_FINISHING;
+    Serial.println(ARC_NOTICE_START_ARM_FINISHING);
+    return;
+  }
+#endif
   if (carriageBlocksArc()) {
     notice = ARC_NOTICE_START_REFUSED;
     Serial.println("START refused: the carriage is moving.");
@@ -1492,6 +1504,9 @@ static void clearStaleRefusals() {
       ((n == ARC_NOTICE_HOME_REFUSED || n == ARC_NOTICE_START_REFUSED) && !carriageBlocksArc())) {
     notice = "";
   }
+#if PROFILE_ENABLED
+  if (n == ARC_NOTICE_START_ARM_FINISHING && !profileArmFinishing()) notice = "";
+#endif
   const char *cn = cNotice;
   if ((cn == C_NOTICE_ARC_MOVING || cn == C_NOTICE_ARC_BUSY_CAL) && !arcBusyForCarriage()) cNotice = "";
   if (cn == C_NOTICE_ARC_OFF && !arcOffForCarriage()) cNotice = "";
@@ -2038,6 +2053,7 @@ static profile::Mode profileModeNow() {
   return profile::validMode((long)m) ? (profile::Mode)m : profile::OFF;
 }
 static bool profileWanted() { return profileModeNow() != profile::OFF; }
+static bool profileArmFinishing() { return pPhase == PP_SETTLING; }
 
 // The carriage working range in mm (only meaningful while calibrated).
 static float pRangeLo() { return carriage::stepsToMm(carriage::inPos()); }
@@ -2432,8 +2448,8 @@ const char PAGE[] PROGMEM = R"rawliteral(
   </div>
   <div id="pfeas"></div>
   <div id="perr"></div>
-  <small>During START moves only, the arm follows the boom's progress: it moves between <span id="pp0">-</span> % and <span id="pp1">-</span> % of the move and
-  has settled before the boom stops. Changes apply at the next START. Not saved: Off after a restart.</small>
+  <small>During START moves only, the arm follows the boom's progress: it moves between <span id="pp0">-</span> % and <span id="pp1">-</span> % of the move,
+  slowing with the boom's ramps, and finishes its last few mm just after the boom stops (START waits for it). Changes apply at the next START. Not saved: Off after a restart.</small>
 </div>
 <div id="diagsec" class="sec">
   <h2>Drivers (DIAG)</h2>

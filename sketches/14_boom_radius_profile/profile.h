@@ -13,7 +13,8 @@
 //   In then back out  (DIP):    r = Outer - (Outer - Inner) * (1 - cos(2 pi u)) / 2
 //   Start out, go in  (OUT_IN): r = Outer - (Outer - Inner) * (1 - cos(pi u)) / 2
 //   Start in, go out  (IN_OUT): r = Inner + (Outer - Inner) * (1 - cos(pi u)) / 2
-// Before p0 the carriage holds the start radius, after p1 the end radius.
+// Before p0 the carriage holds the start radius, after p1 the end radius. With config.h's p0 = 0 and
+// p1 = 1 (the whole move) u = p and there is no hold: the arm starts and finishes with the boom.
 #pragma once
 #include <stdint.h>
 #include <math.h>
@@ -29,6 +30,8 @@ constexpr const char *const MODE_NAMES[MODE_COUNT] = { "Off", "In then back out"
 constexpr float kPi = 3.14159265358979f;
 
 // ---- Checks on the config.h values (compile-time) ----
+// START = 0 and END = 1 are allowed (the whole move); the feasibility check below stays an upper bound
+// for any window, including one that contains the boom's ramps.
 static_assert(PROFILE_START_FRAC >= 0.0f && PROFILE_START_FRAC < PROFILE_END_FRAC && PROFILE_END_FRAC <= 1.0f,
               "need 0 <= PROFILE_START_FRAC < PROFILE_END_FRAC <= 1");
 static_assert(PROFILE_END_FRAC - PROFILE_START_FRAC >= 0.2f, "the active part of the move must be at least 20 % of it");
@@ -103,21 +106,27 @@ inline float k1(Mode m) { return m == DIP ? kPi : (m == OFF ? 0.0f : kPi * 0.5f)
 inline float k2(Mode m) { return m == DIP ? 2.0f * kPi * kPi : (m == OFF ? 0.0f : kPi * kPi * 0.5f); }
 
 // ---- Feasibility (before the boom starts) ----
-// T_active = the shortest time the boom can take from p0 to p1 = (p1 - p0) * distance / vPeak, where
-// vPeak = min(base * (1 + depth), maxHz): the handheld feel's worst case, capped at the boom's top speed.
-//   peak carriage speed  = k1 * span / T_active
-//   peak carriage accel  = k2 * span / T_active^2  (the formula for a boom at constant speed)
-//                        + k1 * span * aWin / ((p1 - p0) * distance)
-// The second acceleration term is ADDED here (sketch 14's choice, conservative): d2r/dt2 =
-// r''(u) u'^2 + r'(u) u'', and u'' is not zero while the boom changes speed inside the active window.
-// aWin = the boom's acceleration setting when that can happen (its start or end ramp reaches into the
-// window, or the handheld feel is on), otherwise 0. FastAccelStepper never accelerates faster than the
-// setting, so this is an upper bound. Both limits scale with the span, so the largest span that would
-// pass at this boom speed is span * min(speedLimit / needSpeed, accelLimit / needAccel).
+// An UPPER BOUND on the carriage speed and acceleration the profile asks for, valid for any window p0..p1,
+// including one that contains the boom's start and end ramps (config.h now uses p0 = 0, p1 = 1).
+// With D = distance in steps, the boom's progress rate is p' = v / D and p'' = a_boom / D, where
+//   0 <= v <= vPeak = min(base * (1 + depth), maxHz)  (the handheld feel's worst case, capped at the top
+//        speed; during the ramps v is lower, so the cruise speed is the largest p' at ANY p), and
+//   |a_boom| <= aWin = the boom's acceleration setting (FastAccelStepper never accelerates faster).
+// The shape has |dr/dp| <= k1 * span / (p1 - p0) and |d2r/dp2| <= k2 * span / (p1 - p0)^2, so
+//   dr/dt   = r'(p) p'                  ->  |dr/dt|   <= k1 * span / T_active
+//   d2r/dt2 = r''(p) p'^2 + r'(p) p''  ->  |d2r/dt2| <= k2 * span / T_active^2 + k1 * span * aWin / ((p1 - p0) D)
+// with T_active = (p1 - p0) * D / vPeak: a LOWER bound on the time from p0 to p1 (the real time is longer
+// when a ramp lies inside the window). Each term takes its own peak, so the sum is conservative (the two
+// peaks are at different p for these shapes). aWin = 0 only when the boom cannot change speed inside the
+// window (no handheld feel and both ramps outside it); with p0 = 0 a ramp is always inside, so aWin is the
+// acceleration setting. tools/profile_sim checks the bound against a brute-force simulated trapezoid move.
+// Both limits scale with the span, so the largest span that would pass at this boom speed is
+// span * min(speedLimit / needSpeed, accelLimit / needAccel).
+// NOT covered: a speed / ramp slider or preset change DURING the move (the check uses the settings at START).
 struct Feasibility {
   bool valid = false;        // false: no boom move to check (distance or speed zero)
   bool ok = false;           // the profile fits within both limits
-  float tActiveS = 0.0f;     // shortest time from p0 to p1
+  float tActiveS = 0.0f;     // lower bound on the time from p0 to p1 (window distance / peak boom speed)
   float needSpeedMmps = 0.0f, limitSpeedMmps = 0.0f;
   float needAccelMmps2 = 0.0f, limitAccelMmps2 = 0.0f;
   float maxSpanMm = 0.0f;    // largest span (Outer - Inner) that would pass at this boom speed
