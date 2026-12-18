@@ -1330,7 +1330,7 @@ static void cHandleStopped() {
 
     case CAS_IN_FOUND: {
       int32_t travel = -pos;    // moved towards IN, so the position went negative
-      Serial.printf("IN sensor found. Carriage travel = %ld steps = %.1f mm (at the calculated %.0f steps/mm)\n",
+      Serial.printf("IN sensor found. Carriage travel = %ld steps = %.1f mm (at the calculated %.3f steps/mm)\n",
                     (long)travel, (double)carriage::stepsToMm(travel), (double)CARRIAGE_STEPS_PER_MM);
       if (travel < carriage::mmToSteps(CARRIAGE_MIN_TRAVEL_MM)) {
         cFault("carriage travel is below CARRIAGE_MIN_TRAVEL_MM: check the sensors and wiring");
@@ -1710,7 +1710,7 @@ static void printCarriageStatus() {
                 (double)posMm, (double)carriage::radiusMm(posMm), (double)RADIUS_AT_IN_END_MM);
   if (cCalibrated) {
     int32_t t = cTravelSteps;
-    Serial.printf("  travel (sensor to sensor): %ld steps = %.1f mm (at the CALCULATED %.0f steps/mm)  working range: %.1f to %.1f mm\n",
+    Serial.printf("  travel (sensor to sensor): %ld steps = %.1f mm (at the CALCULATED %.3f steps/mm)  working range: %.1f to %.1f mm\n",
                   (long)t, (double)carriage::stepsToMm(t), (double)CARRIAGE_STEPS_PER_MM,
                   (double)carriage::stepsToMm(carriage::inPos()), (double)carriage::stepsToMm(carriage::outPos(t)));
   }
@@ -1748,7 +1748,7 @@ static int carriageJson(char *buf, size_t n) {
   return snprintf(buf, n,
            ",\"cstate\":\"%s\",\"cpurpose\":\"%s\",\"ccal\":%d,\"cen\":%d,\"cpos\":%.2f,\"cradius\":%.2f,"
            "\"clo\":%.2f,\"chi\":%.2f,\"ctravel\":%.2f,\"cspeed\":%lu,\"cmin\":%lu,\"cmax\":%lu,"
-           "\"cr0\":%.1f,\"cconc\":%d,\"cspm\":%.1f,\"caddr\":%d,\"cinraw\":%d,\"coutraw\":%d,"
+           "\"cr0\":%.1f,\"cconc\":%d,\"cspm\":%.3f,\"caddr\":%d,\"cinraw\":%d,\"coutraw\":%d,"
            "\"cfault\":\"%s\",\"cnotice\":\"%s\"",
            CSTATE_NAMES[cState], CPURPOSE_NAMES[cPurpose], cal ? 1 : 0, cMotorEnabled ? 1 : 0, (double)posMm,
            (double)carriage::radiusMm(posMm),
@@ -1778,7 +1778,7 @@ static void carriageSetup() {
   cMotorEnabled = false;
   stepper2->setCurrentPosition(0);
 
-  Serial.printf("Carriage: %u mA, %u microsteps, %.0f steps/mm (CALCULATED, not calibrated), travel limit %.0f mm, "
+  Serial.printf("Carriage: %u mA, %u microsteps, %.3f steps/mm (CALCULATED, not calibrated), travel limit %.0f mm, "
                 "seek %.0f mm/s, speed %lu to %lu mm/s (default %lu), ramp %.2f s\n",
                 CARRIAGE_RMS_CURRENT_MA, CARRIAGE_MICROSTEPS, (double)CARRIAGE_STEPS_PER_MM,
                 (double)CARRIAGE_MAX_TRAVEL_MM, (double)CARRIAGE_SEEK_SPEED_MMPS, (unsigned long)CARRIAGE_SPEED_MIN,
@@ -2687,7 +2687,7 @@ function renderCar(s) {
   t += '<br>Motor ' + (s.cen ? 'ENABLED' : 'off') + '. Sensors (raw): IN ' + (s.cinraw ? 'blocked' : 'clear') +
     ', OUT ' + (s.coutraw ? 'blocked' : 'clear') + (s.cen ? '' : ' (ignored while the motor is off)');
   if (!s.cconc) t += '<br>While one axis moves, commands for the other are refused.';
-  t += '<br><small>Distances use a CALCULATED ' + s.cspm.toFixed(0) + ' steps/mm, not yet calibrated. Driver UART address ' + (s.caddr < 0 ? 'none' : s.caddr) + '.</small>';
+  t += '<br><small>Distances use a CALCULATED ' + s.cspm.toFixed(2) + ' steps/mm, not yet calibrated. Driver UART address ' + (s.caddr < 0 ? 'none' : s.caddr) + '.</small>';
   cinfo.innerHTML = t;
 }
 // ---- DIAG section: per driver "not wired" / "ok" / "FAULT" + flags, and the bench readout ----

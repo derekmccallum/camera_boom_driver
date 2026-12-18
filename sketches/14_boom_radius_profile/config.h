@@ -270,6 +270,8 @@ constexpr float CARRIAGE_R_SENSE = 0.05f;
 // Motor: Usongshine 17HS4023 NEMA 17 pancake (model read from its label, user 2026-12-15). Listings give
 // 0.7 A per phase, 4.0 ohm, 3.2 mH, 13 to 14 N.cm holding; one Usongshine listing also says 1.0 A, 3.5 ohm.
 // Do NOT raise this above 700 (the lower, 0.7 A rating) without watching the motor's temperature.
+// The 30-tooth pulley (was 20) needs 1.5 times the motor torque for the same carriage force. Kept at
+// 500 mA: the estimated need is still well below this motor's torque (see CARRIAGE_FOLLOW_ACCEL_MAX).
 constexpr uint16_t CARRIAGE_RMS_CURRENT_MA = 500;
 constexpr uint16_t CARRIAGE_MICROSTEPS = 16;
 constexpr uint16_t CARRIAGE_FULL_STEPS_REV = 200;    // 1.8 degree motor (17HS4023 listings)
@@ -279,14 +281,16 @@ constexpr uint8_t CARRIAGE_UART_ADDR_MAX = 3;
 constexpr uint8_t CARRIAGE_CHIP_VERSION = 0x21;
 
 // ---- Carriage mechanics ----
-// CALCULATED: 20-tooth GT2 pulley, 2 mm pitch = 40 mm of belt per motor revolution; both belt ends
-// are fixed to the gantry, so the gantry moves as far as the belt. 3200 / 40 = 80 steps per mm.
+// CALCULATED: 30-tooth GT2 pulley (user, 2026-12-18; was 20-tooth), 2 mm pitch = 60 mm of belt per motor
+// revolution; both belt ends are fixed to the gantry, so the gantry moves as far as the belt.
+// 3200 / 60 = 53.333 steps per mm (was 80). Not a whole number: it is a float, and every mm -> steps
+// conversion rounds to the nearest step (carriage.h). Distances below stay in mm and keep their meaning.
 // Calibrate on the real carriage (move a measured distance, compare).
-constexpr int CARRIAGE_PULLEY_TEETH = 20;
+constexpr int CARRIAGE_PULLEY_TEETH = 30;
 constexpr float CARRIAGE_BELT_PITCH_MM = 2.0f;
-constexpr float CARRIAGE_MM_PER_REV = CARRIAGE_PULLEY_TEETH * CARRIAGE_BELT_PITCH_MM;   // 40
+constexpr float CARRIAGE_MM_PER_REV = CARRIAGE_PULLEY_TEETH * CARRIAGE_BELT_PITCH_MM;   // 60
 constexpr float CARRIAGE_STEPS_PER_MM =
-    (float)CARRIAGE_FULL_STEPS_REV * CARRIAGE_MICROSTEPS / CARRIAGE_MM_PER_REV;       // 80
+    (float)CARRIAGE_FULL_STEPS_REV * CARRIAGE_MICROSTEPS / CARRIAGE_MM_PER_REV;       // 53.333
 
 // Direction. IN end = the sensor nearest the pole; OUT end = the farthest. Position 0 = the IN
 // sensor, counting up towards OUT.
@@ -326,7 +330,7 @@ constexpr uint32_t CARRIAGE_ENABLE_SETTLE_MS = 20;
 
 // ---- Carriage working area and safety limits ----
 // The working range is the measured sensor-to-sensor travel minus this margin at EACH end, so
-// normal moves never touch a sensor (the sensors are only a safety trip). 5 mm = 400 steps.
+// normal moves never touch a sensor (the sensors are only a safety trip). 5 mm = 267 steps at 53.333 steps/mm.
 constexpr float CARRIAGE_END_MARGIN_MM = 5.0f;
 constexpr float CARRIAGE_MAX_SEEK_MM   = 300.0f;   // a seek longer than this is a fault
 constexpr float CARRIAGE_MIN_TRAVEL_MM = 20.0f;    // measured travel outside min..max is a fault
@@ -334,7 +338,7 @@ constexpr float CARRIAGE_MAX_TRAVEL_MM = 270.0f;   // the mechanics allow no mor
 // ASSUMED: a sensor we are leaving must clear within this distance, or the direction is wrong.
 constexpr float CARRIAGE_LEAVE_MAX_MM = 10.0f;
 // At an unexpected sensor trip the position is re-zeroed to the sensor's known position if it
-// differs by more than this (smaller errors are only logged). About 50 steps, as on the arc.
+// differs by more than this (smaller errors are only logged). About 32 steps at 53.333 steps/mm (was 48 at 80).
 constexpr float CARRIAGE_ERROR_REZERO_MM = 0.6f;
 
 // ================= Radius profile (sketch 14): the carriage follows a boom RUN move =================
