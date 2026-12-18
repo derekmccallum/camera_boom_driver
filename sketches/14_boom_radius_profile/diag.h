@@ -2,7 +2,8 @@
 // for the bench readout, and the decoding of the GSTAT and DRV_STATUS flags read after a DIAG fault.
 //
 // Pure C++, no Arduino calls, so tools/carriage_sim can compile and test it on the host.
-// UNTESTED on hardware. Nothing is wired yet (ARC_DIAG_WIRED and CARRIAGE_DIAG_WIRED are false).
+// UNTESTED on hardware. Both DIAG wires are fitted (user, 2026-12-18) and ARC_DIAG_WIRED and
+// CARRIAGE_DIAG_WIRED are true in config.h; the DIAG bench test has not been run yet.
 //
 // What DIAG means here: the module documentation describes DIAG as going HIGH on a driver error
 // (overtemperature shutdown or short circuit) or on a stall, and as cleared by EN going HIGH.

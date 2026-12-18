@@ -54,10 +54,11 @@
 //   - CONCURRENT_AXES_ALLOWED (config.h, false): while one axis moves, commands for the other are refused.
 //     Carriage calibration is always sequential (refused while the arc is busy).
 //   - DIAG fault inputs (section "DIAG fault inputs"): arc driver DIAG on GPIO 32, carriage driver DIAG
-//     on GPIO 33, each ignored until ARC_DIAG_WIRED / CARRIAGE_DIAG_WIRED is set true in config.h. While
-//     a driver is enabled, a DIAG HIGH for DIAG_CONFIRM_US stops that axis at once: arc = an arc fault
-//     (both motors off until board reset), carriage = a carriage-only fault. The driver's GSTAT /
-//     DRV_STATUS flags are then reported. DIAG is NOT an e-stop. UNTESTED on hardware, nothing wired.
+//     on GPIO 33, both wired with their 10k pull-downs (user, 2026-12-18; ARC_DIAG_WIRED and
+//     CARRIAGE_DIAG_WIRED are true in config.h). While a driver is enabled (after DIAG_ARM_MS), a DIAG
+//     HIGH for DIAG_CONFIRM_US stops that axis at once: arc = an arc fault (both motors off until board
+//     reset), carriage = a carriage-only fault. The driver's GSTAT / DRV_STATUS flags are then reported.
+//     DIAG is NOT an e-stop. UNTESTED on hardware (the DIAG bench test has not been run).
 //
 // Everything below this block up to "Behaviour" is sketch 12's description, still true for the arc.
 //

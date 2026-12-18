@@ -248,7 +248,8 @@ constexpr unsigned long HALT_TIMEOUT_MS = 3000;
 constexpr unsigned long HALT_TIMEOUT_MARGIN_MS = 2500;
 
 // ================= Second axis: the carriage (gantry) on the boom arm =================
-// Everything below is for the carriage. Nothing is wired or measured yet: the pins are a PLAN
+// Everything below is for the carriage. Nothing is measured yet, and apart from the DIAG wire (user,
+// 2026-12-18, see the DIAG block) no carriage wiring is recorded as confirmed: the pins are a PLAN
 // (docs/wiring.md) and every value is marked calculated, assumed or a first guess.
 
 // ---- Carriage pins (PLAN, chosen from the free pins) ----
@@ -374,22 +375,24 @@ constexpr float PROFILE_LEAD_BRAKING_FACTOR = 1.5f;
 constexpr float PROFILE_OUTER_DEFAULT_MM = 100.0f;
 constexpr float PROFILE_INNER_DEFAULT_MM = 50.0f;
 
-// ================= TMC2209 DIAG fault inputs (both drivers). NOTHING IS WIRED YET =================
+// ================= TMC2209 DIAG fault inputs (both drivers). BOTH WIRED (user, 2026-12-18) =================
 // Each Adafruit TMC2209 (ADA6121) DIAG output goes to its own ESP32 input. The module documentation
 // describes DIAG as going HIGH on a driver error (overtemperature shutdown or short circuit) or on a
 // stall, and as cleared by EN going HIGH. StallGuard is NOT configured (TCOOLTHRS stays 0, SGTHRS is
 // not set), so DIAG is taken to mean a driver error. UNVERIFIED: which other conditions raise DIAG.
 // DIAG is NOT an e-stop and does not detect a missing motor, a broken motor wire or the 12 V being cut.
 // DIAG is 3.3 V logic: each driver's VDD is on the ESP32's 3V3.
-constexpr int PIN_DIAG_ARC      = 32;   // arc driver DIAG (user's plan, not wired)
-constexpr int PIN_DIAG_CARRIAGE = 33;   // carriage driver DIAG (user's plan, not wired)
-// A pin is ignored completely (no fault can come from it) until its flag is true. Set each one true
-// only after fitting that driver's DIAG wire AND its 10k pull-down from the GPIO to GND at the ESP32
-// end (so a disconnected wire reads LOW). The internal pull-downs on GPIO 32/33 are also switched
-// on, but the external 10k is still required. Setting each flag true is a separate, deliberate step.
+// WIRED (user, 2026-12-18): both DIAG wires are fitted, arc driver DIAG to GPIO 32 and carriage driver
+// DIAG to GPIO 33, each with its 10k pull-down from the GPIO to GND at the ESP32 end, as planned (so a
+// disconnected wire reads LOW). The internal pull-downs on GPIO 32/33 are also switched on.
+// NOT yet bench-tested (docs/outstanding.md: touch each pin to 3.3 V through 1k with that driver enabled).
+constexpr int PIN_DIAG_ARC      = 32;   // arc driver DIAG (wired, user 2026-12-18)
+constexpr int PIN_DIAG_CARRIAGE = 33;   // carriage driver DIAG (wired, user 2026-12-18)
+// A pin is ignored completely (no fault can come from it) while its flag is false. Set a flag false
+// again if that DIAG wire or its 10k pull-down is ever removed.
 // If ENABLE_ARC_AXIS / ENABLE_CARRIAGE_AXIS is false, that axis's DIAG is ignored too.
-constexpr bool ARC_DIAG_WIRED      = false;
-constexpr bool CARRIAGE_DIAG_WIRED = false;
+constexpr bool ARC_DIAG_WIRED      = true;
+constexpr bool CARRIAGE_DIAG_WIRED = true;
 // FIRST GUESSES, from the Can-Roller (FAULT_CONFIRM_US / FAULT_ARM_MS there), not tuned on this rig:
 constexpr uint32_t DIAG_CONFIRM_US = 1000;   // DIAG must stay HIGH this long before it counts as a fault
 constexpr uint32_t DIAG_ARM_MS     = 50;     // DIAG is ignored for this long after that driver's EN goes LOW
