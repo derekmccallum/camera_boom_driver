@@ -47,6 +47,9 @@ static_assert(PROFILE_FOLLOW_MIN_MMPS > 0.0f && PROFILE_FOLLOW_MIN_MMPS < (float
               "PROFILE_FOLLOW_MIN_MMPS must be positive and below CARRIAGE_SPEED_MIN");
 static_assert(PROFILE_LEAD_BRAKING_FACTOR >= 1.0f && PROFILE_LEAD_BRAKING_FACTOR <= 5.0f,
               "PROFILE_LEAD_BRAKING_FACTOR must be 1 to 5");
+static_assert(PROFILE_BRAKE_SAFETY > 0.0f && PROFILE_BRAKE_SAFETY <= 0.95f, "PROFILE_BRAKE_SAFETY must be in (0, 0.95]");
+static_assert(PROFILE_FOLLOW_LATENCY_S >= PROFILE_UPDATE_MS / 1000.0f && PROFILE_FOLLOW_LATENCY_S <= 0.5f,
+              "PROFILE_FOLLOW_LATENCY_S must cover at least one update and be at most 0.5 s");
 static_assert(PROFILE_OUTER_DEFAULT_MM - PROFILE_INNER_DEFAULT_MM >= PROFILE_MIN_SPAN_MM && PROFILE_INNER_DEFAULT_MM >= 0.0f,
               "the default Outer must be at least PROFILE_MIN_SPAN_MM above the default Inner");
 
@@ -163,10 +166,21 @@ inline Feasibility feasibility(Mode m, float spanMm, float distSteps, float base
   f.ok = f.needSpeedMmps <= speedLimitMmps && f.needAccelMmps2 <= accelLimitMmps2;
   return f;
 }
-// With the config.h limits.
+// With the config.h limits (sketch 15: those are the DEFAULTS of the live settings; the sketch calls
+// feasibility() with the live limits and margin, see profileFeasNext()).
 inline Feasibility feasibilityCfg(Mode m, float spanMm, float distSteps, float baseHz, float boomAccel, float depth, float maxHz) {
   return feasibility(m, spanMm, distSteps, baseHz, boomAccel, depth, maxHz, PROFILE_START_FRAC, PROFILE_END_FRAC,
                      PROFILE_SPEED_MARGIN * (float)CARRIAGE_SPEED_MAX, PROFILE_SPEED_MARGIN * CARRIAGE_FOLLOW_ACCEL_MAX);
+}
+
+// ---- Sketch 15: what START does with the feasibility result (the live "Profile feasibility check") ----
+// mode 0 = Refuse (sketch 14), 1 = Warn, 2 = Off (no check). A result that is not valid (no boom move to
+// check) is handled by the caller before this, whatever the mode. Any other mode value counts as Refuse.
+enum class StartAnswer { Go, GoWarn, Refuse };
+inline StartAnswer startAnswer(int feasMode, const Feasibility &f) {
+  if (feasMode == 2) return StartAnswer::Go;
+  if (f.ok) return StartAnswer::Go;
+  return feasMode == 1 ? StartAnswer::GoWarn : StartAnswer::Refuse;
 }
 
 // ---- Outer / Inner ----
@@ -211,9 +225,20 @@ inline Pair setInner(float newInner, float outer, float lo, float hi, float minS
 // |vDes| < vMin (profile at rest, or the carriage on the profile point) the target is the profile point
 // itself, and the carriage stops there. The target is clamped to the band [bandLo, bandHi] (Inner..Outer
 // inside the working range), so even if loop() stalled the carriage could never go past it.
+//
+// Sketch 15: BRAKE CEILING. With the feasibility check on Warn or Off a profile may need far more than the
+// limits, and the arm then lags and reverses late. FastAccelStepper answers a moveTo() target BEHIND the
+// carriage by decelerating at the acceleration setting and coming back, so the carriage passes that target
+// by up to speed^2 / (2 accel): at a low acceleration setting that could carry it past Inner / Outer (sketch 14
+// relied on its Refuse check for that). When vNowMmps (the carriage's current speed, signed, + = towards
+// Outer) is given, the speed command is also capped at PROFILE_BRAKE_SAFETY x sqrt(2 accel d), d = the
+// distance to the band edge it is heading for, less the distance covered in latencyS (the time until the
+// next command takes effect). So the carriage can always stop inside the band. vNowMmps = NAN (the default)
+// skips it (sketch 14's behaviour, kept for its host test).
 struct FollowCmd { float targetMm; float speedMmps; };
 inline FollowCmd followCommand(float rDes, float vff, float pos, float bandLo, float bandHi,
-                               float gain, float vMin, float vMax, float accel, float leadFactor) {
+                               float gain, float vMin, float vMax, float accel, float leadFactor,
+                               float vNowMmps = NAN, float latencyS = 0.0f) {
   float vDes = vff + gain * (rDes - pos);
   float a = vDes < 0.0f ? -vDes : vDes;
   FollowCmd c;
@@ -223,6 +248,13 @@ inline FollowCmd followCommand(float rDes, float vff, float pos, float bandLo, f
     return c;
   }
   float spd = a > vMax ? vMax : a;
+  if (vNowMmps == vNowMmps) {   // not NaN: sketch 15's brake ceiling
+    float d = vDes > 0.0f ? bandHi - pos : pos - bandLo;
+    d -= (vNowMmps < 0.0f ? -vNowMmps : vNowMmps) * latencyS;
+    if (d < 0.0f) d = 0.0f;
+    float ceil = PROFILE_BRAKE_SAFETY * sqrtf(2.0f * accel * d);
+    if (spd > ceil) spd = ceil < vMin ? vMin : ceil;
+  }
   float lead = leadFactor * spd * spd / (2.0f * accel);
   c.targetMm = clampF(rDes + (vDes > 0.0f ? lead : -lead), bandLo, bandHi);
   c.speedMmps = spd;

@@ -95,8 +95,17 @@ static_assert(CARRIAGE_SPEED_MIN >= 1 && CARRIAGE_SPEED_MIN <= CARRIAGE_SPEED_DE
               "need 1 <= CARRIAGE_SPEED_MIN <= CARRIAGE_SPEED_DEFAULT <= CARRIAGE_SPEED_MAX");
 static_assert(CARRIAGE_SEEK_SPEED_MMPS >= 1.0f && CARRIAGE_SEEK_SPEED_MMPS <= (float)CARRIAGE_SPEED_MAX,
               "CARRIAGE_SEEK_SPEED_MMPS must be between 1 mm/s and CARRIAGE_SPEED_MAX");
-static_assert(CARRIAGE_SPEED_MAX * CARRIAGE_STEPS_PER_MM < 20000.0f,
-              "the top carriage speed would exceed 20 kHz of step pulses");
+// Sketch 15: was "CARRIAGE_SPEED_MAX x steps/mm < 20 kHz". The live max speed can go up to
+// TUNE_CARRIAGE_SPEED_MAX_MAX, so that is what must stay below the step-rate cap.
+static_assert(TUNE_CARRIAGE_SPEED_MAX_MAX * CARRIAGE_STEPS_PER_MM < (float)TUNE_STEP_RATE_CAP_HZ,
+              "the top of the carriage max speed range would exceed TUNE_STEP_RATE_CAP_HZ");
+static_assert(CARRIAGE_SPEED_MAX >= TUNE_CARRIAGE_SPEED_MAX_MIN && CARRIAGE_SPEED_MAX <= TUNE_CARRIAGE_SPEED_MAX_MAX,
+              "the default CARRIAGE_SPEED_MAX must lie inside its TUNE range");
+static_assert(CARRIAGE_SEEK_SPEED_MMPS <= (float)TUNE_CARRIAGE_SPEED_MAX_MAX, "the seek speed must fit the step-rate cap");
+static_assert(CARRIAGE_STEP_CHECK_OVERTRAVEL_MM > 0.0f && CARRIAGE_STEP_CHECK_OVERTRAVEL_MM < CARRIAGE_MIN_TRAVEL_MM,
+              "CARRIAGE_STEP_CHECK_OVERTRAVEL_MM must be positive and shorter than the minimum travel");
+static_assert(CARRIAGE_STEP_CHECK_WARN_MM > 0.0f && CARRIAGE_STEP_CHECK_WARN_MM < CARRIAGE_STEP_CHECK_OVERTRAVEL_MM,
+              "CARRIAGE_STEP_CHECK_WARN_MM must be positive and below the overtravel");
 static_assert(CARRIAGE_RAMP_TIME_S >= 0.05f && CARRIAGE_RAMP_TIME_S <= 5.0f, "CARRIAGE_RAMP_TIME_S out of range");
 static_assert(CARRIAGE_END_MARGIN_MM >= 1.0f, "the end margin must be at least 1 mm");
 static_assert(CARRIAGE_MIN_TRAVEL_MM > 2.0f * CARRIAGE_END_MARGIN_MM,
@@ -132,7 +141,35 @@ inline uint32_t speedHz(float mmps) {
   uint32_t hz = (uint32_t)(mmps * CARRIAGE_STEPS_PER_MM + 0.5f);
   return hz < 1 ? 1 : hz;
 }
-// Acceleration for a move at cruise speed hz: it ramps up (and down) in CARRIAGE_RAMP_TIME_S.
+// Sketch 15: the live max speed (mm/s) instead of CARRIAGE_SPEED_MAX.
+inline uint32_t speedMmpsClampTo(long v, uint32_t maxMmps) {
+  if (maxMmps < CARRIAGE_SPEED_MIN) maxMmps = CARRIAGE_SPEED_MIN;
+  if (v < (long)CARRIAGE_SPEED_MIN) return CARRIAGE_SPEED_MIN;
+  if (v > (long)maxMmps) return maxMmps;
+  return (uint32_t)v;
+}
+// Sketch 15: acceleration in steps/s^2 for an acceleration in mm/s^2 (manual moves and the follower).
+inline uint32_t accelStepsFor(float mmps2) {
+  float a = mmps2 * CARRIAGE_STEPS_PER_MM + 0.5f;
+  return a < 1.0f ? 1 : (uint32_t)a;
+}
+// Sketch 15: time in seconds for a move of `steps` at cruise speed hz and acceleration accel (steps/s^2).
+inline float moveSecondsAccel(float steps, uint32_t hz, uint32_t accel) {
+  float v = (float)hz, a = (float)(accel < 1 ? 1 : accel);
+  if (steps < 0.0f) steps = -steps;
+  if (steps >= v * v / a) return steps / v + v / a;
+  return 2.0f * sqrtf(steps / a);
+}
+// Sketch 15: the peak speed (steps/s) a move of `steps` reaches: the cruise speed, or less if it is too
+// short to reach it (triangle).
+inline float peakSpeedFor(float steps, uint32_t hz, uint32_t accel) {
+  if (steps < 0.0f) steps = -steps;
+  float tri = sqrtf(steps * (float)accel);
+  return tri < (float)hz ? tri : (float)hz;
+}
+
+// Seeks (calibration, the back-off to the IN end, Check carriage steps): acceleration for a move at cruise
+// speed hz: it ramps up (and down) in CARRIAGE_RAMP_TIME_S. (Sketch 14 used this for every carriage move.)
 inline uint32_t accelFor(uint32_t hz) {
   uint32_t a = (uint32_t)((float)hz / CARRIAGE_RAMP_TIME_S);
   return a < 1 ? 1 : a;

@@ -1,9 +1,11 @@
-// config.h - pins and tunables for sketch 14 (sketch 13: arc axis plus a carriage that slides along
-// the boom arm and changes the camera's distance from the pole; plus the "Radius profile", in which the
-// carriage follows a curve during a boom RUN move, see "Radius profile" below).
-// UNTESTED on hardware. Everything except the PROFILE_ / CARRIAGE_FOLLOW_ values is sketch 13's,
-// unchanged. Every CARRIAGE_ value is marked calculated, assumed or measured: nothing for the carriage
-// is measured yet.
+// config.h - pins and tunables for sketch 15, the TUNING build (sketch 14: arc axis plus a carriage that
+// slides along the boom arm and changes the camera's distance from the pole, plus the "Radius profile").
+// UNTESTED on hardware. Sketch 15 turns nine of sketch 14's fixed PERFORMANCE limits into live settings
+// (web sliders, saved in NVS on request): see "Live tuning settings" at the end. The constants those
+// settings replace keep their sketch 14 names and values below and are now only the DEFAULTS of the live
+// settings (the page's "Settings for config.h" output prints lines with the same names, ready to paste).
+// Every SAFETY value (sensors, margins, seek limits, timeouts, DIAG) is sketch 14's, unchanged.
+// Every CARRIAGE_ value is marked calculated, assumed or measured: nothing for the carriage is measured yet.
 // Network name and passwords live in secrets.h (gitignored).
 #pragma once
 #include <stdint.h>
@@ -40,6 +42,7 @@ constexpr unsigned long UART_BAUD = 115200;
 constexpr float R_SENSE = 0.05f;
 
 // ---- Motor / driver settings ----
+// Sketch 15: the DEFAULT of the live "Arc motor current" setting (range TUNE_ARC_CURRENT_MIN/MAX below).
 constexpr uint16_t MOTOR_RMS_CURRENT_MA = 800;   // UNTESTED. With R_SENSE 0.05 this is about 800 mA real; sketch 08 passed at about 740 mA real. Raise further only after loading it, with a heatsink
 constexpr uint16_t MICROSTEPS           = 16;
 constexpr uint16_t MOTOR_FULL_STEPS_REV = 200;   // 1.8 degree motor
@@ -108,7 +111,10 @@ constexpr uint32_t SEEK_SPEED_HZ = 2000;
 // the real times scale with the real ratio. Time a real 180 degree move once the
 // arm is calibrated. HOME uses the same speed and ramp as a run.
 constexpr float SWEEP_DEG            = 180.0f;
-constexpr float SWEEP_TIME_FASTEST_S = 2.5f;   // slider maximum
+// Sketch 15: SWEEP_TIME_FASTEST_S is the DEFAULT of the live "Arc fastest 180 degree sweep" setting
+// (range TUNE_SWEEP_TIME_FASTEST_MIN/MAX below), and LEG_SPEED_MAX_HZ is the speed slider's top end
+// at that default. The firmware computes the live top end from the live setting (tune.h).
+constexpr float SWEEP_TIME_FASTEST_S = 2.5f;   // slider maximum (default)
 constexpr float SWEEP_TIME_SLOWEST_S = 6.0f;   // slider minimum, also the default
 
 // Ramp up / down timespan range in seconds (live-adjustable from the web slider).
@@ -272,6 +278,7 @@ constexpr float CARRIAGE_R_SENSE = 0.05f;
 // Do NOT raise this above 700 (the lower, 0.7 A rating) without watching the motor's temperature.
 // The 30-tooth pulley (was 20) needs 1.5 times the motor torque for the same carriage force. Kept at
 // 500 mA: the estimated need is still well below this motor's torque (see CARRIAGE_FOLLOW_ACCEL_MAX).
+// Sketch 15: the DEFAULT of the live "Carriage motor current" setting (300 to 700 mA, TUNE_ below).
 constexpr uint16_t CARRIAGE_RMS_CURRENT_MA = 500;
 constexpr uint16_t CARRIAGE_MICROSTEPS = 16;
 constexpr uint16_t CARRIAGE_FULL_STEPS_REV = 200;    // 1.8 degree motor (17HS4023 listings)
@@ -315,11 +322,18 @@ constexpr uint32_t CARRIAGE_SPEED_MIN     = 5;      // slider limits in mm/s
 // slider's maximum follows it; the default and the seek speed are unchanged. With the 30-tooth pulley,
 // 200 mm/s is about 3.3 motor revolutions per second and about 10,700 steps/s (10,667).
 // The radius profile may use up to PROFILE_SPEED_MARGIN x this (160 mm/s).
+// Sketch 15: the DEFAULT of the live "Carriage max speed" setting (TUNE_CARRIAGE_SPEED_MAX_MIN/MAX).
 constexpr uint32_t CARRIAGE_SPEED_MAX     = 200;
 constexpr uint32_t CARRIAGE_SPEED_DEFAULT = 30;
-// Acceleration = speed / ramp time. Speed and acceleration are set when a move starts and never
-// changed during it (changing the acceleration mid-move can overshoot in FastAccelStepper).
+// Sketch 14: acceleration = speed / ramp time for every carriage move. Sketch 15: only the SEEKS use this
+// (calibration, the back-off to the IN end, and "Check carriage steps"): 20 mm/s / 0.5 s = 40 mm/s^2.
+// Speed and acceleration are set when a move starts and never changed during it (changing the
+// acceleration mid-move can overshoot in FastAccelStepper).
 constexpr float CARRIAGE_RAMP_TIME_S = 0.5f;
+// Sketch 15: the DEFAULT of the live "Carriage manual-move acceleration" setting (mm/s^2), used for the
+// manual GO / IN / MID / OUT moves and the radius profile's move to its start radius. 400 = what sketch 14
+// gave at full speed (200 mm/s / 0.5 s). Range TUNE_CARRIAGE_MOVE_ACCEL_MIN/MAX below.
+constexpr float CARRIAGE_MOVE_ACCEL_MMPS2 = 400.0f;
 
 // ---- Carriage start-up and parking ----
 // The radius axis is used rarely, so it stays OFF until asked for: it does not calibrate at boot,
@@ -369,7 +383,15 @@ constexpr float PROFILE_MIN_SPAN_MM = 5.0f;
 constexpr uint32_t PROFILE_UPDATE_MS = 20;
 // START is refused unless the profile's peak carriage speed and acceleration stay within this fraction
 // of CARRIAGE_SPEED_MAX and CARRIAGE_FOLLOW_ACCEL_MAX. The rest is headroom for the error correction.
+// Sketch 15: the DEFAULT of the live "Profile margin" setting (0.5 to 1.0), and the check itself is
+// the live three-way setting PROFILE_FEASIBILITY_MODE (below).
 constexpr float PROFILE_SPEED_MARGIN = 0.8f;
+// Sketch 15: what START does when the profile needs more than PROFILE_SPEED_MARGIN x the limits.
+// 0 = Refuse (sketch 14's behaviour), 1 = Warn (START is allowed; the need, the limits and "the arm may lag
+// the curve" are shown), 2 = Off (no check). DEFAULT of the live setting: 1 = Warn. Whatever the mode, the
+// follower clamps its commands to the live speed and acceleration limits and the working range, so a
+// profile that needs more only makes the arm lag the curve.
+constexpr int PROFILE_FEASIBILITY_MODE = 1;
 // Acceleration of the carriage while it follows (mm/s^2). Set once when the follow begins and never
 // changed during it. The user's choice (2026-12-18; was 200), NOT yet verified on the loaded carriage.
 // With PROFILE_SPEED_MARGIN 0.8 the profile may ask for up to 320 mm/s^2 (about 0.033 g). A normal
@@ -379,14 +401,23 @@ constexpr float PROFILE_SPEED_MARGIN = 0.8f;
 // with speed; it was about 70 times at 200 mm/s^2 on the 20-tooth pulley). The limit that matters is the
 // drop arm and camera swinging like a pendulum: the camera tilts by roughly acceleration / g, about
 // 2 degrees at 320 mm/s^2. Lower this if the camera sways on footage.
+// Sketch 15: the DEFAULT of the live "Profile follower acceleration" setting (TUNE_FOLLOW_ACCEL_MIN/MAX).
 constexpr float CARRIAGE_FOLLOW_ACCEL_MAX = 400.0f;
 // Following (see profile.h, followCommand). FIRST GUESSES, check the tracking error on the bench:
 // speed command = profile slope (feed-forward) + GAIN x position error, clamped to MIN..CARRIAGE_SPEED_MAX.
+// Sketch 15: the gain is the DEFAULT of the live "Profile tracking gain" setting (0.5 to 10 per second).
 constexpr float PROFILE_TRACK_GAIN_PER_S   = 3.0f;    // 1 mm behind = 3 mm/s faster
 constexpr float PROFILE_FOLLOW_MIN_MMPS    = 0.5f;    // below this the target is the profile point itself
 // The moveTo() target is put this many braking distances (speed^2 / (2 accel)) beyond the profile point,
 // so the speed command, not the target, sets the pace. 1.5 = 50 % more than the braking distance.
 constexpr float PROFILE_LEAD_BRAKING_FACTOR = 1.5f;
+// Sketch 15 (new): the follower's brake ceiling (profile.h, followCommand). The speed command never exceeds
+// PROFILE_BRAKE_SAFETY x sqrt(2 x follow acceleration x distance to the band edge it is heading for), less the
+// distance covered in PROFILE_FOLLOW_LATENCY_S, so a late reversal (an over-limit profile let through by Warn
+// or Off) cannot carry the carriage past Inner / Outer. FIRST GUESSES: the latency is the 20 ms update plus
+// an ASSUMED 30 ms of steps already queued in FastAccelStepper.
+constexpr float PROFILE_BRAKE_SAFETY = 0.9f;
+constexpr float PROFILE_FOLLOW_LATENCY_S = 0.05f;
 // Outer / Inner after boot (mm from the IN sensor). Clamped to the measured working range at use.
 constexpr float PROFILE_OUTER_DEFAULT_MM = 100.0f;
 constexpr float PROFILE_INNER_DEFAULT_MM = 50.0f;
@@ -412,6 +443,82 @@ constexpr bool CARRIAGE_DIAG_WIRED = true;
 // FIRST GUESSES, from the Can-Roller (FAULT_CONFIRM_US / FAULT_ARM_MS there), not tuned on this rig:
 constexpr uint32_t DIAG_CONFIRM_US = 1000;   // DIAG must stay HIGH this long before it counts as a fault
 constexpr uint32_t DIAG_ARM_MS     = 50;     // DIAG is ignored for this long after that driver's EN goes LOW
+
+// ================= Live tuning settings (sketch 15) =================
+// Nine PERFORMANCE limits are live settings: a slider each on the page (the "Tuning" section), /tune?key=K&value=V,
+// saved in NVS only when "Save settings" is pressed. Their DEFAULTS are the sketch 14 constants above (same names).
+// The table, the clamping and the "Settings for config.h" text are in tune.h (host-tested by tools/tune_sim).
+// Speed and acceleration settings take effect at the start of the next move, never mid-move; the two motor
+// currents are written to the drivers over UART only while both motors are at rest.
+// The hard range of each slider is below. ALL RANGES ARE FIRST GUESSES for a light camera (under 1 kg, probably
+// much less), chosen so the user can go past what the hardware can do and tune DOWN. A value inside a range
+// is NOT known to be safe for the motors, the drivers or the camera: see docs/speed_and_current.md.
+
+// Carriage max speed (mm/s): caps manual carriage moves and the profile follower; the manual speed slider's top.
+// 400 mm/s = 21,333 steps/s at the calculated 53.333 steps/mm, about 6.7 motor revolutions per second.
+constexpr uint32_t TUNE_CARRIAGE_SPEED_MAX_MIN  = 5;
+constexpr uint32_t TUNE_CARRIAGE_SPEED_MAX_MAX  = 400;
+constexpr uint32_t TUNE_CARRIAGE_SPEED_MAX_STEP = 5;
+// Carriage manual-move acceleration (mm/s^2): GO / IN / MID / OUT and the profile's move to its start radius.
+// Seeks (calibration, Check carriage steps) keep CARRIAGE_SEEK_SPEED_MMPS / CARRIAGE_RAMP_TIME_S.
+constexpr uint32_t TUNE_CARRIAGE_MOVE_ACCEL_MIN  = 50;
+constexpr uint32_t TUNE_CARRIAGE_MOVE_ACCEL_MAX  = 5000;
+constexpr uint32_t TUNE_CARRIAGE_MOVE_ACCEL_STEP = 50;
+// Profile follower acceleration (mm/s^2), set once when a follow begins.
+constexpr uint32_t TUNE_FOLLOW_ACCEL_MIN  = 50;
+constexpr uint32_t TUNE_FOLLOW_ACCEL_MAX  = 5000;
+constexpr uint32_t TUNE_FOLLOW_ACCEL_STEP = 50;
+// Carriage motor current (mA RMS). Ceiling 700: the 17HS4023 is listed at 0.7 A per phase (one listing says 1.0 A).
+// With 0.05 ohm sense resistors the driver's current steps are about 57 mA, so the read-back value differs a little.
+constexpr uint32_t TUNE_CARRIAGE_CURRENT_MIN  = 300;
+constexpr uint32_t TUNE_CARRIAGE_CURRENT_MAX  = 700;
+constexpr uint32_t TUNE_CARRIAGE_CURRENT_STEP = 50;
+// Arc motor current (mA RMS). The HANPOSE 17HS4401S listings give 1.5 to 1.7 A per phase. The Adafruit
+// TMC2209 board has NO heatsink: watch the driver temperature flags (otpw, t120...) and fit a heatsink
+// before running near the top of this range for long.
+constexpr uint32_t TUNE_ARC_CURRENT_MIN  = 400;
+constexpr uint32_t TUNE_ARC_CURRENT_MAX  = 1500;
+constexpr uint32_t TUNE_ARC_CURRENT_STEP = 50;
+// Arc fastest 180 degree sweep (s, ramps included at RAMP_TIME_MIN_S): sets the arc speed slider's top end.
+// 1.0 s gives 42,660 steps/s at the ESTIMATED 142.2 steps/degree (about 800 motor rpm): far beyond what the
+// motor can be expected to do on 12 V; it is there to be tuned down from.
+constexpr float TUNE_SWEEP_TIME_FASTEST_MIN  = 1.0f;
+constexpr float TUNE_SWEEP_TIME_FASTEST_MAX  = 6.0f;
+constexpr float TUNE_SWEEP_TIME_FASTEST_STEP = 0.1f;
+// Profile tracking gain (per second).
+constexpr float TUNE_TRACK_GAIN_MIN  = 0.5f;
+constexpr float TUNE_TRACK_GAIN_MAX  = 10.0f;
+constexpr float TUNE_TRACK_GAIN_STEP = 0.1f;
+// Profile margin (fraction of the speed and acceleration limits the feasibility check allows).
+constexpr float TUNE_PROFILE_MARGIN_MIN  = 0.5f;
+constexpr float TUNE_PROFILE_MARGIN_MAX  = 1.0f;
+constexpr float TUNE_PROFILE_MARGIN_STEP = 0.01f;
+
+// Highest step rate either axis may be commanded (steps/s). FastAccelStepper 2.0.x on the ESP32 allows
+// up to 200,000 steps/s per stepper (esp32_queue.h: 80 ticks at 16 MHz, read from the installed source);
+// this is a deliberately lower cap. The firmware also never commands more than the stepper's own
+// getMaxSpeedInHz(). Both TUNE maxima above stay below it (checked in tune.h).
+constexpr uint32_t TUNE_STEP_RATE_CAP_HZ = 50000;
+
+// ---- Persistence (Preferences / NVS) ----
+// Saved only by "Save settings" and only while both motors are at rest (a flash write stalls both ESP32
+// cores' cache and would disturb the step timing). Change TUNE_LAYOUT_VERSION whenever the set of keys
+// or their storage units change: stored values with another version are ignored (defaults are used).
+constexpr char TUNE_NVS_NAMESPACE[] = "boomtune";
+constexpr uint32_t TUNE_LAYOUT_VERSION = 1;
+
+// ---- Tuning readouts ----
+// Each driver's DRV_STATUS / GSTAT is read over UART at most once per TUNE_DRIVER_POLL_MS, and only while
+// BOTH motors are at rest (a UART read blocks loop() for a few ms, up to about 15 ms per register with no reply).
+constexpr uint32_t TUNE_DRIVER_POLL_MS = 1000;
+// The carriage's peak acceleration is ESTIMATED from its ramp-generator speed sampled this often (ms).
+constexpr uint32_t TUNE_ACCEL_SAMPLE_MS = 20;
+// "Check carriage steps": the carriage seeks the IN sensor at CARRIAGE_SEEK_SPEED_MMPS. If the sensor is not
+// reached within this distance past where the firmware expects it (position 0), more steps than that were
+// lost (or the sensor moved): carriage fault. A FIRST GUESS.
+constexpr float CARRIAGE_STEP_CHECK_OVERTRAVEL_MM = 10.0f;
+// A difference above this is reported as lost steps (about 27 steps at 53.333 steps/mm).
+constexpr float CARRIAGE_STEP_CHECK_WARN_MM = 0.5f;
 
 // ---- WiFi / web ----
 // Station mode: join the home network and take a DHCP address.
