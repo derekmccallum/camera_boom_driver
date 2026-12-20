@@ -6,8 +6,14 @@
 // Also tests diag.h: the DIAG confirm / arm timing, when a DIAG pin is watched or bench-latched,
 // and the decoding of the GSTAT / DRV_STATUS flags.
 //
-// Build and run (from the repository root):
+// Sketch 15 (the tuning build): its carriage.h and diag.h keep every function and value tested here (it adds
+// acceleration-based helpers, tested in tools/tune_sim, and CARRIAGE_SPEED_MAX = 200 is now the DEFAULT of a
+// live setting), so this test is built against it too, unchanged.
+//
+// Build and run (from the repository root), for sketch 14 and for sketch 15:
 //   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/14_boom_radius_profile \
+//       tools/carriage_sim/carriage_sim.cpp -o tools/carriage_sim/carriage_sim && tools/carriage_sim/carriage_sim
+//   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/15_boom_tuning \
 //       tools/carriage_sim/carriage_sim.cpp -o tools/carriage_sim/carriage_sim && tools/carriage_sim/carriage_sim
 // Exit status 0 = every check held.
 #include <cstdio>

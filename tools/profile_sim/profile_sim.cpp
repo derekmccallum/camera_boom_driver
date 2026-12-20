@@ -7,8 +7,15 @@
 // a FastAccelStepper moveTo() (accelerate to the speed limit, brake to stop at the target, decelerate
 // and reverse when the target is behind). The model is not the library: the bench test decides.
 //
-// Build and run (from the repository root):
+// Sketch 15 (the tuning build) has the same profile.h maths plus profile::startAnswer(); built against it
+// (it has tune.h) this test also runs the follower at the TUNE minima and maxima of the live speed,
+// acceleration and gain settings, with profiles far beyond them (Warn / Off let START through), and checks
+// that the arm never goes faster than the live speed limit or leaves Inner..Outer.
+//
+// Build and run (from the repository root), for sketch 14 and for sketch 15:
 //   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/14_boom_radius_profile \
+//       tools/profile_sim/profile_sim.cpp -o tools/profile_sim/profile_sim && tools/profile_sim/profile_sim
+//   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/15_boom_tuning \
 //       tools/profile_sim/profile_sim.cpp -o tools/profile_sim/profile_sim && tools/profile_sim/profile_sim
 // Exit status 0 = every check held.
 #include <cstdio>
@@ -16,6 +23,10 @@
 #include <algorithm>
 #include <vector>
 #include "profile.h"
+#if __has_include("tune.h")
+#include "tune.h"
+#define HAVE_TUNE 1
+#endif
 
 static int g_fail = 0, g_run = 0;
 #define CHECK(cond) do { g_run++; if (!(cond)) { g_fail++; std::printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -103,7 +114,8 @@ struct Carriage {
 struct TrackResult { double maxErr; double endErr; double maxSpeed; double minPos; double maxPos; double errAtBoomEnd; };
 
 // Run the follower on a simulated boom move; the loop() tick is PROFILE_UPDATE_MS.
-static TrackResult track(Mode m, float outer, float inner, Boom b, float accel, float vMax) {
+static TrackResult track(Mode m, float outer, float inner, Boom b, float accel, float vMax,
+                         float gain = PROFILE_TRACK_GAIN_PER_S) {
   Carriage c;
   c.x = startRadius(m, outer, inner);
   const double dt = 0.0005;
@@ -117,8 +129,14 @@ static TrackResult track(Mode m, float outer, float inner, Boom b, float accel, 
       float p = (float)(b.x / b.dist);
       float rDes = radiusAt(m, outer, inner, p);
       float vff = slopeAt(m, outer, inner, p) * (float)(b.v / b.dist);
-      FollowCmd cmd = followCommand(rDes, vff, (float)c.x, lo, hi, PROFILE_TRACK_GAIN_PER_S,
+#ifdef HAVE_TUNE   // sketch 15: with the brake ceiling, fed the carriage's current speed, as the firmware does
+      FollowCmd cmd = followCommand(rDes, vff, (float)c.x, lo, hi, gain,
+                                    PROFILE_FOLLOW_MIN_MMPS, vMax, accel, PROFILE_LEAD_BRAKING_FACTOR,
+                                    (float)c.v, PROFILE_FOLLOW_LATENCY_S);
+#else
+      FollowCmd cmd = followCommand(rDes, vff, (float)c.x, lo, hi, gain,
                                     PROFILE_FOLLOW_MIN_MMPS, vMax, accel, PROFILE_LEAD_BRAKING_FACTOR);
+#endif
       target = cmd.targetMm; speed = cmd.speedMmps;
       r.maxErr = std::max(r.maxErr, std::fabs(rDes - c.x));   // measured as the firmware does: at each tick
     }
@@ -434,6 +452,42 @@ int main() {
     std::printf("  track dip 100 mm, fastest boom (REFUSED by the check, largest span %.1f mm): max error would be %.1f mm\n",
                 f.maxSpanMm, r.maxErr);
   }
+
+#ifdef HAVE_TUNE
+  // ---- Sketch 15: the follower at the TUNE minima and maxima of the live limits ----
+  // With the feasibility check on Warn or Off, START may go with a profile far beyond the limits. The follower
+  // must still never command more than the live speed limit (the acceleration is set once, to the live value,
+  // and the model never exceeds it), never leave Inner..Outer, and still settle on the end radius.
+  {
+    using namespace tune;
+    struct Lim { int32_t v, a, g; const char *name; };
+    const Lim lims[] = {
+      { DEFS[CAR_SPEED_MAX].min, DEFS[FOLLOW_ACCEL].min, DEFS[TRACK_GAIN].min, "TUNE minima " },
+      { DEFS[CAR_SPEED_MAX].def, DEFS[FOLLOW_ACCEL].def, DEFS[TRACK_GAIN].def, "defaults    " },
+      { DEFS[CAR_SPEED_MAX].max, DEFS[FOLLOW_ACCEL].max, DEFS[TRACK_GAIN].max, "TUNE maxima " },
+      { DEFS[CAR_SPEED_MAX].max, DEFS[FOLLOW_ACCEL].min, DEFS[TRACK_GAIN].max, "fast, soft  " },
+      { DEFS[CAR_SPEED_MAX].min, DEFS[FOLLOW_ACCEL].max, DEFS[TRACK_GAIN].max, "slow, stiff " },
+    };
+    const double topHz = (double)legSpeedMaxHz(DEFS[SWEEP_FASTEST].min);   // the fastest boom the TUNE range allows
+    for (const Lim &L : lims)
+      for (Mode m : { DIP, OUT_IN, IN_OUT })
+        for (double base : { (double)LEG_SPEED_MIN_HZ, topHz }) {
+          float vLim = (float)L.v, aLim = (float)L.a, g = toValue(TRACK_GAIN, L.g);
+          Boom b{ 15600, base, base / RAMP_TIME_MIN_S, SHAKE_DEPTH_LIMIT, 1.0 };
+          b.wave = 1;
+          b.cap = topHz;
+          float outer = 200, inner = 20;   // a 180 mm span: far beyond the minima
+          Feasibility f = feasibility(m, outer - inner, 15600, (float)base, (float)(base / RAMP_TIME_MIN_S), SHAKE_DEPTH_LIMIT,
+                                      (float)topHz, P0, P1, toValue(MARGIN, DEFS[MARGIN].max) * vLim, toValue(MARGIN, DEFS[MARGIN].max) * aLim);
+          TrackResult r = track(m, outer, inner, b, aLim, vLim, g);
+          CHECK(r.maxSpeed <= vLim + 1e-3);
+          CHECK(r.minPos >= inner - 1e-3 && r.maxPos <= outer + 1e-3);
+          if (m == DIP && base == topHz)
+            std::printf("  tune %s (%3d mm/s, %4d mm/s^2, gain %4.1f), dip 180 mm, boom %5.0f Hz: feasible %s, peak %.1f mm/s, max error %.1f mm\n",
+                        L.name, (int)L.v, (int)L.a, g, base, f.ok ? "yes" : "no ", r.maxSpeed, r.maxErr);
+        }
+  }
+#endif
 
   std::printf("%d checks, %d failed\n", g_run, g_fail);
   return g_fail ? 1 : 0;

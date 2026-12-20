@@ -10,8 +10,14 @@
 // as the sketch's shakeUpdate(). It is NOT the real stepper: it does not
 // model the command pipeline (a few tens of ms of queued steps) or the library's rounding.
 //
-// Build and run (from the repository root):
+// Sketches 13, 14 and 15 have the same shake.h (byte for byte) and the same preset table and speed range
+// defaults in config.h. Sketch 15's arc top speed is a live setting: this test uses its DEFAULT
+// (LEG_SPEED_MAX_HZ); the firmware passes the live top end as shake.h's maxHz, which the generator never exceeds.
+//
+// Build and run (from the repository root), for sketch 12 and for sketch 15:
 //   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/12_boom_presets \
+//       tools/shake_sim/shake_sim.cpp -o tools/shake_sim/shake_sim && tools/shake_sim/shake_sim
+//   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/15_boom_tuning \
 //       tools/shake_sim/shake_sim.cpp -o tools/shake_sim/shake_sim && tools/shake_sim/shake_sim
 // Exit status 0 = every assertion held.
 #include <cstdint>
