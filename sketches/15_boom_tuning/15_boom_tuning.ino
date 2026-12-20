@@ -1,3 +1,28 @@
+// 15_boom_tuning
+// THE TUNING BUILD: sketch 14 (below) with nine of its fixed PERFORMANCE limits turned into live settings,
+// so the user can run the boom at what the hardware can do and tune down. Every SAFETY mechanism is sketch
+// 14's: the limit sensors and their trips, the working-range clamps, latched faults, DIAG fault handling,
+// STOP and STOP & DISABLE, the OTA motor guard and the refusals while the other axis moves.
+//   - Settings (tune.h has the table; ranges TUNE_* in config.h, defaults = sketch 14's constants): carriage
+//     max speed, carriage manual-move acceleration, profile follower acceleration, carriage and arc motor
+//     currents, arc fastest 180 degree sweep (the arc speed slider's top end), profile tracking gain, profile
+//     feasibility check (Refuse / Warn / Off, default Warn) and profile margin. Page section "Tuning",
+//     /tune?key=K&value=V (HTTP 400 when out of range or not a number), serial 't' prints them.
+//   - Speed and acceleration settings are read when a move STARTS (the follower's when a profile run starts),
+//     never mid-move. The motor currents are written over UART, then read back, only while both motors are
+//     at rest. Settings changes are refused while an OTA update runs.
+//   - Persistence: "Save settings" (/tune/save) writes them to NVS and "Restore defaults" (/tune/restore)
+//     clears NVS, both ONLY while both motors are at rest (a flash write stalls both cores). Loaded and
+//     clamped at boot (layout version key). "Settings for config.h" (/tune/config, serial 't').
+//   - Readouts: per carriage move and profile run, the peak speed and acceleration commanded (and the
+//     tracking error); "Check carriage steps" (/c/check, serial 'k'): a slow seek to the IN sensor that
+//     reports the position difference (lost steps); each driver's temperature and fault flags, read over
+//     UART at most once per second per driver and only while both motors are at rest.
+//   - The profile follower has a brake ceiling (profile.h), so with Warn / Off an over-limit profile only
+//     makes the arm lag: it can still always stop inside Inner..Outer.
+// STATUS: UNTESTED on hardware.
+//
+// Sketch 14's description, still true except where the block above says otherwise:
 // 14_boom_radius_profile
 // Sketch 13 (below, unchanged in behaviour) PLUS a "Radius profile": during a boom RUN move (START)
 // the carriage moves AT THE SAME TIME, following a smooth curve of the boom's progress p (0..1 =
@@ -120,6 +145,7 @@
 // Serial monitor (115200 baud): 'g' = START, 's' = STOP, 'h' = HOME, 'r' = RESET
 // (seek the boundaries again), 'd' = hard stop and disable (reset the board to
 // restart), '?' = status. Carriage: 'c' = Calibrate radius, 'i' / 'm' / 'o' = IN / MID / OUT.
+// Sketch 15: 'k' = Check carriage steps, 't' = tuning settings, readouts and the config.h lines.
 //
 // STATUS: UNTESTED on hardware. shake.h is host-tested by tools/shake_sim, carriage.h by tools/carriage_sim.
 //
@@ -143,11 +169,13 @@
 #include <ElegantOTA.h>
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
+#include <Preferences.h>
 #include "config.h"
 #include "shake.h"
 #include "carriage.h"
 #include "diag.h"
 #include "profile.h"
+#include "tune.h"
 #include "secrets.h"
 
 // OTA web update credentials (/update) live in secrets.h (gitignored; placeholders
@@ -214,12 +242,14 @@ static_assert(sizeof(CSTATE_NAMES) / sizeof(CSTATE_NAMES[0]) == (size_t)C_FAULT 
               "CSTATE_NAMES must list every CState in order");
 // CP_PREPOS and CP_FOLLOW are the radius profile's (sketch 14): the move to the start radius before the
 // boom starts, and following the boom.
-enum CPurpose { CP_NONE, CP_BACKOFF, CP_GOTO, CP_PREPOS, CP_FOLLOW };
-static const char *CPURPOSE_NAMES[] = { "none", "backoff", "goto", "prepos", "follow" };
+// CP_CHECK and CP_CHECKBACK are sketch 15's "Check carriage steps": the slow seek to the IN sensor, and the
+// slow move back to the usual position inside the IN end.
+enum CPurpose { CP_NONE, CP_BACKOFF, CP_GOTO, CP_PREPOS, CP_FOLLOW, CP_CHECK, CP_CHECKBACK };
+static const char *CPURPOSE_NAMES[] = { "none", "backoff", "goto", "prepos", "follow", "check", "checkback" };
 // Radius profile phase (sketch 14). idle = no profile run under way.
 enum PPhase { PP_IDLE, PP_POSITIONING, PP_FOLLOWING, PP_SETTLING };
 static const char *PPHASE_NAMES[] = { "idle", "positioning", "following", "settling" };
-enum CAfterStop { CAS_NONE, CAS_OUT_FOUND, CAS_IN_FOUND, CAS_TRIP };
+enum CAfterStop { CAS_NONE, CAS_OUT_FOUND, CAS_IN_FOUND, CAS_TRIP, CAS_CHECK_FOUND };   // CAS_CHECK_FOUND: sketch 15
 enum CDir { C_TOWARD_IN, C_TOWARD_OUT };
 
 // Debounced optical limit sensor.
@@ -256,6 +286,18 @@ std::atomic<uint32_t> legSpeedHz(LEG_SPEED_DEFAULT_HZ);
 std::atomic<uint32_t> rampTimeMs(RAMP_TIME_DEFAULT_MS);
 std::atomic<uint32_t> shakeLevel(SHAKE_PRESET_DEFAULT);   // handheld feel preset, 0..SHAKE_PRESET_COUNT-1
 std::atomic<bool> otaActive(false);
+// Sketch 15: the live tuning settings, in tune.h's stored units (set from NVS or the defaults in setup(),
+// before the web task starts; written by the web task's /tune and by loop()'s Restore defaults).
+std::atomic<int32_t> tuneVal[tune::KEY_COUNT];
+static int32_t tv(tune::Key k) { return tuneVal[k].load(); }
+// The arc speed slider's top end set for the current move (sketch 14: always LEG_SPEED_MAX_HZ). loop() only.
+uint32_t appliedMaxHz = LEG_SPEED_MAX_HZ;
+// Sketch 15: the motor currents last written to each driver (mA, -1 = never) and what the driver then
+// reported (TMCStepper's rms_current(): IRUN as written, VSENSE read back from CHOPCONF), and whether the
+// write reached the driver (its IFCNT write counter moved). Written by loop() only.
+volatile int32_t arcCurrentWritten = -1, arcCurrentRead = -1;
+volatile int32_t cCurrentWritten = -1, cCurrentRead = -1;
+volatile bool arcCurrentAck = true, cCurrentAck = true;
 // The arc driver is enabled (EN LOW), and when that last began (for DIAG_ARM_MS). Set only in
 // startCalibration(), cleared in haltAndDisable() and onOtaStart().
 volatile bool arcMotorEnabled = false;
@@ -331,6 +373,22 @@ static uint32_t shakeLevelNow() {
   return l < (uint32_t)SHAKE_PRESET_COUNT ? l : (uint32_t)SHAKE_PRESET_COUNT - 1;
 }
 static float shakeDepthNow() { return SHAKE_PRESET_DEPTH[shakeLevelNow()]; }
+
+// Sketch 15: the arc speed slider's top end from the live "fastest 180 degree sweep" setting (tune.h), and
+// never above what FastAccelStepper allows on this stepper. Sketch 14 used the constant LEG_SPEED_MAX_HZ.
+static uint32_t arcMaxHzLive() {
+  uint32_t hz = tune::legSpeedMaxHz(tv(tune::SWEEP_FASTEST));
+  if (stepper) {
+    uint32_t lib = stepper->getMaxSpeedInHz();
+    if (lib > 0 && hz > lib) hz = lib;
+  }
+  return hz;
+}
+// The arc speed for the next move: the slider's value, but never above the live top end.
+static uint32_t arcSpeedForMove() {
+  uint32_t hz = legSpeedHz.load(), mx = arcMaxHzLive();
+  return hz > mx ? mx : hz;
+}
 
 // Acceleration for a move with cruise speed hz and ramp timespan rampMs:
 // it ramps up (and down) in rampMs milliseconds.
@@ -415,7 +473,9 @@ static void printHelp() {
   Serial.println("  p  radius profile: next mode (Off -> In then back out -> Start out, go in -> Start in, go out -> Off)");
   Serial.println("  q  radius profile: Off");
 #endif
-  Serial.println("  ?  state, position, sensors and driver diagnostics");
+  Serial.println("  k  Check carriage steps: slow seek to the IN sensor, report the difference (lost steps), park (sketch 15)");
+  Serial.println("  t  tuning: the live settings, the readouts and the 'Settings for config.h' lines (sketch 15)");
+  Serial.println("  ?  state, position, sensors and driver diagnostics (and the tuning readouts)");
 }
 
 static void printArcStatus() {
@@ -478,15 +538,18 @@ static bool configureDriver() {
   driver.mstep_reg_select(true);   // microsteps from UART, not MS1/MS2
   driver.toff(5);
   driver.microsteps(MICROSTEPS);
-  driver.rms_current(MOTOR_RMS_CURRENT_MA);
+  uint16_t mA = (uint16_t)tv(tune::ARC_CURRENT);   // sketch 15: the live setting (default MOTOR_RMS_CURRENT_MA)
+  driver.rms_current(mA);
   driver.en_spreadCycle(false);    // StealthChop: quiet
   driver.pwm_autoscale(true);
 
   // Read back: microsteps must match exactly; current is quantised by the
   // driver (sketch 05 read back 397 mA for 400), so allow 10 %.
-  int currentErr = absI((int32_t)driver.rms_current() - (int32_t)MOTOR_RMS_CURRENT_MA);
+  int currentErr = absI((int32_t)driver.rms_current() - (int32_t)mA);
   bool ok = driver.microsteps() == MICROSTEPS &&
-            currentErr <= (int)(MOTOR_RMS_CURRENT_MA / 10);
+            currentErr <= (int)(mA / 10);
+  arcCurrentWritten = mA;
+  arcCurrentRead = driver.rms_current();
   Serial.printf("Configured: %u mA, %u microsteps -> %s\n",
                 driver.rms_current(), driver.microsteps(), ok ? "OK" : "READBACK MISMATCH");
   return ok;
@@ -546,6 +609,7 @@ static bool startMoveTo(int32_t target, uint32_t hz, uint32_t rampMs) {
   appliedBaseHz = hz;
   appliedCmdHz = hz;
   appliedRampMs = rampMs;
+  appliedMaxHz = arcMaxHzLive();   // sketch 15: the top end for this move (the handheld feel's cap), fixed until it ends
   stepper->setSpeedInHz(hz);
   stepper->setAcceleration(accelFor(hz, rampMs));
   MoveResultCode r = stepper->moveTo(target);
@@ -595,7 +659,7 @@ static void shakeBegin(int32_t target) {
 
 static void startRunLeg(Dir d) {
   runDir = d;
-  uint32_t hz = legSpeedHz.load();
+  uint32_t hz = arcSpeedForMove();   // sketch 15: capped at the live top end (was legSpeedHz.load())
   uint32_t rmp = rampTimeMs.load();
   int32_t target = (d == AWAY_FROM_HOME) ? farPos() : homePos();
   Serial.printf("RUN: %s (%s sensor side) at %lu Hz, ramp %.1f s, to position %ld (about %.1f s for the full working area)\n",
@@ -607,7 +671,7 @@ static void startRunLeg(Dir d) {
 
 static void startHome() {
   runDir = AWAY_FROM_HOME;   // the next START travels away from home
-  uint32_t hz = legSpeedHz.load();
+  uint32_t hz = arcSpeedForMove();   // sketch 15: capped at the live top end (was legSpeedHz.load())
   uint32_t rmp = rampTimeMs.load();
   Serial.printf("HOME: to position %ld at %lu Hz, ramp %.1f s\n",
                 (long)homePos(), (unsigned long)hz, rmp / 1000.0f);
@@ -660,6 +724,7 @@ static void startCalibration() {
 static void applyMotionParams() {
   if (purpose != P_RUN && purpose != P_HOME) return;
   uint32_t wantHz = legSpeedHz.load();
+  if (wantHz > appliedMaxHz) wantHz = appliedMaxHz;   // sketch 15: never above the top end this move started with
   uint32_t wantRampMs = rampTimeMs.load();
   if (wantHz == appliedBaseHz && wantRampMs == appliedRampMs) return;
   appliedBaseHz = wantHz;
@@ -684,7 +749,7 @@ static void shakeUpdate() {
   if (state != S_MOVING || purpose != P_RUN) return;   // shake is off outside a RUN move
   shake::Update u = shakeMove.update(millis(), stepper->getPositionAfterCommandsCompleted(),
                                      appliedBaseHz, accelFor(appliedBaseHz, appliedRampMs),
-                                     shakeDepthNow(), (float)LEG_SPEED_MAX_HZ);
+                                     shakeDepthNow(), (float)appliedMaxHz);   // sketch 15: was LEG_SPEED_MAX_HZ
   if (!u.send) return;
   appliedCmdHz = u.hz;
   stepper->setSpeedInHz(u.hz);
@@ -1058,6 +1123,36 @@ unsigned long cHaltStartMs = 0;
 unsigned long cEnableStartMs = 0;
 unsigned long cHoldStartMs = 0;
 bool cPreposArrived = false;         // radius profile: the move to the start radius has just arrived (cArrived)
+// Sketch 15: the speed (steps/s) and acceleration (steps/s^2) the current carriage move was started with, for
+// the STOP timeout (decelerating from hz at accel takes hz / accel s; sketch 14 used CARRIAGE_RAMP_TIME_S).
+uint32_t cMoveHz = 1, cMoveAccel = 1;
+
+// Sketch 15: tuning readouts for a carriage move. peakHz = the ramp generator's speed (sampled every
+// TUNE_ACCEL_SAMPLE_MS), peakCmdHz = the largest speed command sent, accelSet = the acceleration setting
+// (FastAccelStepper never accelerates harder), peakAccelEst = the largest change of the sampled speed per
+// second (an ESTIMATE). Units steps/s and steps/s^2. `cur` is written by loop() only; `last` is copied from
+// it when the carriage stops being busy and is read by the web task (two buffers, as for the notices).
+struct CStat {
+  const char *kind = "";   // string literal: "manual move", "profile run", "seek", "step check"
+  float peakHz = 0, peakCmdHz = 0, accelSet = 0, peakAccelEst = 0;
+  float maxErrMm = -1;     // profile runs only (-1 = n/a)
+};
+CStat cStatCur;
+CStat cStatLast[2];
+volatile int cStatLastIdx = 0;
+volatile bool cStatHaveLast = false;
+volatile bool cStatRunning = false;
+bool cStatWasBusy = false;
+uint32_t cStatSampleMs = 0;
+float cStatPrevHz = 0;
+
+// Sketch 15: "Check carriage steps" result (written by loop(), read by the web task).
+enum CkState { CK_NONE, CK_RUNNING, CK_DONE, CK_CANCELLED, CK_FAILED };
+static const char *CK_NAMES[] = { "none", "running", "done", "cancelled", "failed" };
+volatile CkState ckState = CK_NONE;
+volatile int32_t ckDiffSteps = 0;    // where the IN sensor stopped the carriage minus 0 (the expected sensor position)
+volatile int32_t ckTripSteps = 0;    // position when the sensor was first seen blocked (before the stop)
+std::atomic<bool> cCheckRequested(false);
 
 static CDir cOpposite(CDir d) { return d == C_TOWARD_IN ? C_TOWARD_OUT : C_TOWARD_IN; }
 static Limit &cLimitFor(CDir d) { return d == C_TOWARD_IN ? inLimit : outLimit; }
@@ -1132,14 +1227,17 @@ static bool configureCarriageDriver() {
   driver2->mstep_reg_select(true);   // microsteps from UART, not MS1/MS2
   driver2->toff(5);
   driver2->microsteps(CARRIAGE_MICROSTEPS);
-  driver2->rms_current(CARRIAGE_RMS_CURRENT_MA);
+  uint16_t mA = (uint16_t)tv(tune::CAR_CURRENT);   // sketch 15: the live setting (default CARRIAGE_RMS_CURRENT_MA)
+  driver2->rms_current(mA);
   driver2->en_spreadCycle(false);    // StealthChop: quiet
   driver2->pwm_autoscale(true);
 
   // Read back, as for the arc driver: microsteps exactly, current within 10 % (it is quantised).
-  int currentErr = absI((int32_t)driver2->rms_current() - (int32_t)CARRIAGE_RMS_CURRENT_MA);
+  int currentErr = absI((int32_t)driver2->rms_current() - (int32_t)mA);
   bool ok = driver2->microsteps() == CARRIAGE_MICROSTEPS &&
-            currentErr <= (int)(CARRIAGE_RMS_CURRENT_MA / 10);
+            currentErr <= (int)(mA / 10);
+  cCurrentWritten = mA;
+  cCurrentRead = driver2->rms_current();
   Serial.printf("Carriage configured: %u mA, %u microsteps -> %s\n",
                 driver2->rms_current(), driver2->microsteps(), ok ? "OK" : "READBACK MISMATCH");
   return ok;
@@ -1166,6 +1264,7 @@ static void cHaltAndDisable() {
 // The arc keeps working and keeps its calibration. Calibrate radius clears it (unless the arc is off).
 static void cFault(const char *reason) {
   cHaltAndDisable();
+  if (ckState == CK_RUNNING) ckState = CK_FAILED;   // sketch 15
   cPurpose = CP_NONE;
   cAfterStop = CAS_NONE;
   cAfterHaltDisable = false;
@@ -1183,6 +1282,7 @@ static void cFault(const char *reason) {
 // Back to IDLE (the radius axis is off: not calibrated, motor disabled).
 static void cGoIdle(const char *why) {
   cHaltAndDisable();
+  if (ckState == CK_RUNNING) ckState = CK_CANCELLED;   // sketch 15
   cCalibrated = false;
   cPurpose = CP_NONE;
   cAfterStop = CAS_NONE;
@@ -1236,15 +1336,45 @@ static void cEnableThen(bool calibrate, int32_t target, uint32_t hz) {
   cState = C_ENABLING;
 }
 
+// Sketch 15: a carriage speed never above the step-rate cap or what FastAccelStepper allows on this stepper.
+static uint32_t cCapHz(uint32_t hz) {
+  if (hz > TUNE_STEP_RATE_CAP_HZ) hz = TUNE_STEP_RATE_CAP_HZ;
+  if (stepper2) {
+    uint32_t lib = stepper2->getMaxSpeedInHz();
+    if (lib > 0 && hz > lib) hz = lib;
+  }
+  return hz < 1 ? 1 : hz;
+}
+// Sketch 15: the manual carriage speed (mm/s) for the next move: the slider's value, never above the live max.
+static uint32_t cSpeedForMoveMmps() {
+  return carriage::speedMmpsClampTo((long)cSpeedMmps.load(), (uint32_t)tv(tune::CAR_SPEED_MAX));
+}
+// Sketch 15: start the tuning readout of a new carriage move.
+static void cStatBegin(const char *kind, uint32_t hz, uint32_t accel) {
+  cStatCur = CStat();
+  cStatCur.kind = kind;
+  cStatCur.peakCmdHz = (float)hz;
+  cStatCur.accelSet = (float)accel;
+  cStatSampleMs = millis();
+  cStatPrevHz = 0;
+  cStatRunning = true;
+}
+
 // Start an absolute move. Speed and acceleration are set here, once, and are NEVER changed during
 // the move (changing the acceleration mid-move can make FastAccelStepper overshoot).
-static bool cStartMoveTo(int32_t target, uint32_t hz) {
+// Sketch 15: the acceleration (steps/s^2) is passed in: the live manual-move setting for GO / IN / MID / OUT
+// and the profile's move to its start radius, the fixed seek ramp for calibration and Check carriage steps.
+static bool cStartMoveTo(int32_t target, uint32_t hz, uint32_t accel, const char *statKind) {
   if (!cMotorEnabled) {   // never step with EN2 HIGH (the state machine should make this impossible)
     cFault("internal error: a carriage move was started with the motor disabled");
     return false;
   }
+  hz = cCapHz(hz);
+  cMoveHz = hz;
+  cMoveAccel = accel < 1 ? 1 : accel;
+  cStatBegin(statKind, hz, cMoveAccel);
   stepper2->setSpeedInHz(hz);
-  stepper2->setAcceleration(carriage::accelFor(hz));
+  stepper2->setAcceleration(cMoveAccel);
   MoveResultCode r = stepper2->moveTo(target);
   cMoveStartMs = millis();
   if (r != MOVE_OK) {
@@ -1265,11 +1395,17 @@ static void cBeginLeg(CDir d) {
   cOtherCleared = !cLimitFor(cOpposite(d)).blocked;
 }
 
+// Sketch 15: GO / IN / MID / OUT (CP_GOTO) and the profile's move to its start radius (CP_PREPOS) use the live
+// manual-move acceleration; the back-off after calibration and the step check's moves use the seek ramp.
 static void cStartGoto(int32_t target, uint32_t hz, CPurpose p) {
   CDir d = target >= stepper2->getCurrentPosition() ? C_TOWARD_OUT : C_TOWARD_IN;
   cBeginLeg(d);
   cPurpose = p;
-  if (cStartMoveTo(target, hz)) cState = C_MOVING;
+  bool manual = p == CP_GOTO || p == CP_PREPOS;
+  uint32_t accel = manual ? carriage::accelStepsFor((float)tv(tune::CAR_MOVE_ACCEL)) : carriage::accelFor(hz);
+  const char *kind = p == CP_PREPOS ? "profile: move to the start radius" : manual ? "manual move"
+                   : (p == CP_CHECK || p == CP_CHECKBACK) ? "step check" : "seek";
+  if (cStartMoveTo(target, hz, accel, kind)) cState = C_MOVING;
 }
 
 // Calibration step 2: from the OUT sensor towards the IN sensor, slowly.
@@ -1277,7 +1413,7 @@ static void cStartMeasure() {
   cBeginLeg(C_TOWARD_IN);
   Serial.printf("CARRIAGE MEASURE: towards the IN sensor at %.0f mm/s (max %ld steps)\n",
                 (double)CARRIAGE_SEEK_SPEED_MMPS, (long)cMaxSeekSteps());
-  if (cStartMoveTo(stepper2->getCurrentPosition() - cMaxSeekSteps(), cSeekHz())) cState = C_CAL_MEASURE;
+  if (cStartMoveTo(stepper2->getCurrentPosition() - cMaxSeekSteps(), cSeekHz(), carriage::accelFor(cSeekHz()), "seek")) cState = C_CAL_MEASURE;
 }
 
 // Calibration step 1 (the motor is already enabled and settled): seek the OUT sensor, slowly.
@@ -1297,7 +1433,7 @@ static void cStartCalibration() {
   cBeginLeg(C_TOWARD_OUT);
   Serial.printf("CARRIAGE SEEK: towards the OUT sensor at %.0f mm/s (max %ld steps)\n",
                 (double)CARRIAGE_SEEK_SPEED_MMPS, (long)cMaxSeekSteps());
-  if (cStartMoveTo(cMaxSeekSteps(), cSeekHz())) cState = C_CAL_OUT;
+  if (cStartMoveTo(cMaxSeekSteps(), cSeekHz(), carriage::accelFor(cSeekHz()), "seek")) cState = C_CAL_OUT;
 }
 
 // C_ENABLING has waited CARRIAGE_ENABLE_SETTLE_MS: send the first step pulses now.
@@ -1362,6 +1498,22 @@ static void cHandleStopped() {
       break;
     }
 
+    case CAS_CHECK_FOUND: {   // sketch 15: Check carriage steps
+      // pos is where the IN sensor stopped the carriage at the seek speed, as in calibration (which set 0 there).
+      ckDiffSteps = pos;
+      bool lost = tune::stepsLost(pos);
+      Serial.printf("CHECK CARRIAGE STEPS: the IN sensor stopped the carriage at %ld steps (%.2f mm); expected 0. "
+                    "First seen blocked at %ld steps (%.2f mm). Difference %ld steps = %.2f mm: %s\n",
+                    (long)pos, (double)carriage::stepsToMm(pos), (long)ckTripSteps, (double)carriage::stepsToMm(ckTripSteps),
+                    (long)pos, (double)carriage::stepsToMm(pos),
+                    lost ? "MORE than 0.5 mm, steps were LOST (or the IN sensor moved)" : "within 0.5 mm, no steps lost");
+      ckState = CK_DONE;
+      cResyncToEdge(C_TOWARD_IN, pos);   // re-zeroed if above CARRIAGE_ERROR_REZERO_MM, as for any trip
+      Serial.println("  Moving back to the IN end at the seek speed, then parking.");
+      cStartGoto(carriage::inPos(), cSeekHz(), CP_CHECKBACK);
+      break;
+    }
+
     case CAS_TRIP:
       Serial.printf("UNEXPECTED: the carriage %s sensor tripped during a move towards it. Stopped.\n", cEndName(cMoveDir));
       cResyncToEdge(cMoveDir, pos);
@@ -1393,6 +1545,15 @@ static void cArrived() {
       cEnterHold();
       cPreposArrived = true;
       break;
+    case CP_CHECK:    // sketch 15: the seek ended without the IN sensor
+      ckState = CK_FAILED;
+      cFault("Check carriage steps: the IN sensor was not reached within CARRIAGE_STEP_CHECK_OVERTRAVEL_MM past where it "
+             "was expected. More steps than that were lost, or the sensor moved or failed. Press Calibrate radius");
+      break;
+    case CP_CHECKBACK:   // sketch 15: back inside the IN end after the step check
+      Serial.println("Check carriage steps: back at the IN end. Parking.");
+      cEnterHold();
+      break;
     default:
       cFault("internal error: the carriage arrived with no purpose");
       break;
@@ -1422,7 +1583,14 @@ static void cCheckMotion() {
     switch (cState) {
       case C_CAL_OUT:     cStopAtLimit(CAS_OUT_FOUND); break;
       case C_CAL_MEASURE: cStopAtLimit(CAS_IN_FOUND);  break;
-      case C_MOVING:      cStopAtLimit(CAS_TRIP);      break;
+      case C_MOVING:
+        if (cPurpose == CP_CHECK) {   // sketch 15: the step check found the IN sensor (expected, not a trip)
+          ckTripSteps = stepper2->getCurrentPosition();
+          cStopAtLimit(CAS_CHECK_FOUND);
+        } else {
+          cStopAtLimit(CAS_TRIP);
+        }
+        break;
       default:            break;
     }
     return;
@@ -1466,7 +1634,9 @@ static void cCheckHalting() {
     cHaltForced = true;
     Serial.printf("Carriage %s sensor tripped while stopping: forced stop\n", cEndName(cMoveDir));
   }
-  unsigned long haltTimeoutMs = (unsigned long)(CARRIAGE_RAMP_TIME_S * 1000.0f) + HALT_TIMEOUT_MARGIN_MS;
+  // Sketch 15: the deceleration time of THIS move (speed / acceleration it was started with); sketch 14 used
+  // CARRIAGE_RAMP_TIME_S, which no longer bounds it once the acceleration is a live setting.
+  unsigned long haltTimeoutMs = (unsigned long)(1000.0f * (float)cMoveHz / (float)cMoveAccel) + HALT_TIMEOUT_MARGIN_MS;
   if (haltTimeoutMs < HALT_TIMEOUT_MS) haltTimeoutMs = HALT_TIMEOUT_MS;
 
   if (!stepper2->isRunning() && millis() - cHaltStartMs > 30) {
@@ -1475,6 +1645,7 @@ static void cCheckHalting() {
       cNotice = C_NOTICE_TRIP;
     }
     Serial.printf("Carriage STOPPED at %ld steps.\n", (long)stepper2->getCurrentPosition());
+    if (ckState == CK_RUNNING) ckState = CK_CANCELLED;   // sketch 15: STOP during Check carriage steps
     bool disableQueued = cAfterHaltDisable;
     cAfterHaltDisable = false;
     switch (carriage::stateAfterHalt(disableQueued, cCalibrated)) {
@@ -1524,6 +1695,7 @@ static void cDoStop() {
       cGoIdle("Carriage calibration cancelled (motor disabled). Press Calibrate radius to try again.");
     } else {
       Serial.println("STOP: carriage move cancelled before it started.");
+      if (ckState == CK_RUNNING) ckState = CK_CANCELLED;   // sketch 15
       cPark();
     }
   } else if (s == C_CAL_OUT || s == C_CAL_MEASURE || s == C_MOVING) {
@@ -1627,15 +1799,56 @@ static void cDoMove(int32_t req) {
   else if (req == C_REQ_MID) target = carriage::midPos(travel);
   else if (req == C_REQ_OUT) target = carriage::outPos(travel);
   else target = carriage::clampTarget(carriage::mmToSteps((float)req / 100.0f), travel);
-  uint32_t hz = carriage::speedHz((float)cSpeedMmps.load());   // read once, at the start of the move
+  // Sketch 15: read once, at the start of the move, and capped at the live max speed (was cSpeedMmps as set).
+  uint32_t mmps = cSpeedForMoveMmps();
+  uint32_t hz = cCapHz(carriage::speedHz((float)mmps));
+  uint32_t accel = carriage::accelStepsFor((float)tv(tune::CAR_MOVE_ACCEL));
   cNotice = "";
-  Serial.printf("CARRIAGE GOTO: %ld steps (%.1f mm from IN, radius %.1f mm) at %lu mm/s = %lu Hz, about %.1f s%s\n",
+  Serial.printf("CARRIAGE GOTO: %ld steps (%.1f mm from IN, radius %.1f mm) at %lu mm/s = %lu Hz, %ld mm/s2, about %.1f s%s\n",
                 (long)target, (double)carriage::stepsToMm(target), (double)carriage::radiusMm(carriage::stepsToMm(target)),
-                (unsigned long)cSpeedMmps.load(), (unsigned long)hz,
-                (double)carriage::moveSeconds((float)absI(target - stepper2->getCurrentPosition()), hz),
+                (unsigned long)mmps, (unsigned long)hz, (long)tv(tune::CAR_MOVE_ACCEL),
+                (double)carriage::moveSecondsAccel((float)absI(target - stepper2->getCurrentPosition()), hz, accel),
                 a == carriage::MoveAnswer::EnableThenMove ? " (enabling the motor first)" : "");
   if (a == carriage::MoveAnswer::EnableThenMove) cEnableThen(false, target, hz);
   else cStartGoto(target, hz, CP_GOTO);   // HOLDING: the motor is still enabled
+}
+
+// Sketch 15: "Check carriage steps" (page button, /c/check, serial 'k'). From PARKED or HOLDING, calibrated,
+// with the arc at rest (whatever CONCURRENT_AXES_ALLOWED says) and no radius profile run: seek the IN sensor
+// at the slow seek speed (CARRIAGE_SEEK_SPEED_MMPS, the calibration ramp) up to CARRIAGE_STEP_CHECK_OVERTRAVEL_MM
+// past position 0, report where it stopped against 0, re-sync as for any sensor trip, then move back to the
+// usual position inside the IN end at the seek speed and park. Like calibration, this seek's target lies past
+// the sensor: the sensor stops it (the working-range clamp is for normal moves).
+static bool profileIdleForCarriage();   // defined in the radius profile section (true when it is not compiled)
+static void cDoCheck() {
+  CState s = cState;
+  carriage::MoveAnswer a = carriage::moveAnswer(s, cCalibrated, arcBusyForCarriage(), arcOffForCarriage(), false);
+  switch (a) {
+    case carriage::MoveAnswer::RefuseArcOff:  cRefuse(C_NOTICE_ARC_OFF); return;
+    case carriage::MoveAnswer::RefuseBusy:    cRefuse("Check carriage steps refused: the carriage is busy. Press STOP or wait."); return;
+    case carriage::MoveAnswer::RefuseOff:     cRefuse(C_NOTICE_OFF); return;
+    case carriage::MoveAnswer::RefuseArcBusy: cRefuse("Check carriage steps refused: the arc is moving. Wait until both axes are at rest."); return;
+    default: break;
+  }
+  if (!profileIdleForCarriage()) {
+    cRefuse("Check carriage steps refused: a radius profile run is under way.");
+    return;
+  }
+  int32_t target = -carriage::mmToSteps(CARRIAGE_STEP_CHECK_OVERTRAVEL_MM);
+  cNotice = "";
+  ckState = CK_RUNNING;
+  ckDiffSteps = 0;
+  ckTripSteps = 0;
+  Serial.printf("CHECK CARRIAGE STEPS: from %ld steps (%.1f mm) to the IN sensor at %.0f mm/s (at most %.0f mm past position 0)%s\n",
+                (long)stepper2->getCurrentPosition(), (double)carriage::stepsToMm(stepper2->getCurrentPosition()),
+                (double)CARRIAGE_SEEK_SPEED_MMPS, (double)CARRIAGE_STEP_CHECK_OVERTRAVEL_MM,
+                a == carriage::MoveAnswer::EnableThenMove ? " (enabling the motor first)" : "");
+  if (a == carriage::MoveAnswer::EnableThenMove) {
+    cEnableThen(false, target, cSeekHz());
+    cPendingPurpose = CP_CHECK;
+  } else {
+    cStartGoto(target, cSeekHz(), CP_CHECK);   // HOLDING: the motor is still enabled
+  }
 }
 
 static void cProcessRequests() {
@@ -1644,6 +1857,7 @@ static void cProcessRequests() {
     cStopRequested.store(false);
     cResetRequested.store(false);
     cCalibrateRequested.store(false);
+    cCheckRequested.store(false);
     cMoveReq.store(C_REQ_NONE);
     return;
   }
@@ -1653,6 +1867,35 @@ static void cProcessRequests() {
   if (cCalibrateRequested.exchange(false)) cDoCalibrate();
   int32_t req = cMoveReq.exchange(C_REQ_NONE);
   if (req != C_REQ_NONE) cDoMove(req);   // refused while the arc is DISABLED or faulted (only RESET is accepted then)
+  if (cCheckRequested.exchange(false)) cDoCheck();   // sketch 15
+}
+
+// Sketch 15: tuning readouts. Every TUNE_ACCEL_SAMPLE_MS while the carriage is busy: sample the ramp
+// generator's speed (peak speed, and the change per second = an ESTIMATE of the acceleration). When the
+// carriage stops being busy (arrived, stopped, tripped, faulted, disabled), the move's figures become the "last".
+static void cStatService() {
+  bool busyNow = carriage::busy(cState);
+  // Not while stopping at a sensor: that forced stop is not a commanded acceleration.
+  if (busyNow && cState != C_STOPPING && cStatRunning && stepper2) {
+    uint32_t now = millis();
+    uint32_t dt = now - cStatSampleMs;
+    if (dt >= TUNE_ACCEL_SAMPLE_MS) {
+      float hz = fabsf((float)stepper2->getCurrentSpeedInMilliHz(false) / 1000.0f);
+      if (hz > cStatCur.peakHz) cStatCur.peakHz = hz;
+      float acc = fabsf(hz - cStatPrevHz) * 1000.0f / (float)dt;
+      if (acc > cStatCur.peakAccelEst) cStatCur.peakAccelEst = acc;
+      cStatPrevHz = hz;
+      cStatSampleMs = now;
+    }
+  }
+  if (cStatWasBusy && !busyNow && cStatRunning) {
+    int k = cStatLastIdx ^ 1;
+    cStatLast[k] = cStatCur;
+    cStatLastIdx = k;
+    cStatHaveLast = true;
+    cStatRunning = false;
+  }
+  cStatWasBusy = busyNow;
 }
 
 // The carriage's part of loop(). Never blocks (except the driver re-scan of Calibrate radius in C_DRIVER_FAIL).
@@ -1703,6 +1946,7 @@ static void carriageLoop() {
     default:   // C_IDLE, C_PARKED, C_FAULT, C_DRIVER_FAIL: motor disabled, sensors ignored
       break;
   }
+  cStatService();   // sketch 15
 }
 
 // OTA is permitted only when the carriage motor is stopped and disabled (PARKED counts, HOLDING does not).
@@ -1770,7 +2014,7 @@ static int carriageJson(char *buf, size_t n) {
            cal ? (double)carriage::stepsToMm(carriage::inPos()) : 0.0,
            cal ? (double)carriage::stepsToMm(carriage::outPos(t)) : 0.0,
            cal ? (double)carriage::stepsToMm(t) : 0.0,
-           (unsigned long)cSpeedMmps.load(), (unsigned long)CARRIAGE_SPEED_MIN, (unsigned long)CARRIAGE_SPEED_MAX,
+           (unsigned long)cSpeedForMoveMmps(), (unsigned long)CARRIAGE_SPEED_MIN, (unsigned long)tv(tune::CAR_SPEED_MAX),   // sketch 15: live max
            (double)RADIUS_AT_IN_END_MM, CONCURRENT_AXES_ALLOWED ? 1 : 0, (double)CARRIAGE_STEPS_PER_MM,
            cDriverAddr, rawBlocked(inLimit) ? 1 : 0, rawBlocked(outLimit) ? 1 : 0,
            (const char *)cFaultReason, (const char *)cNotice);
@@ -1793,11 +2037,12 @@ static void carriageSetup() {
   cMotorEnabled = false;
   stepper2->setCurrentPosition(0);
 
-  Serial.printf("Carriage: %u mA, %u microsteps, %.3f steps/mm (CALCULATED, not calibrated), travel limit %.0f mm, "
-                "seek %.0f mm/s, speed %lu to %lu mm/s (default %lu), ramp %.2f s\n",
-                CARRIAGE_RMS_CURRENT_MA, CARRIAGE_MICROSTEPS, (double)CARRIAGE_STEPS_PER_MM,
-                (double)CARRIAGE_MAX_TRAVEL_MM, (double)CARRIAGE_SEEK_SPEED_MMPS, (unsigned long)CARRIAGE_SPEED_MIN,
-                (unsigned long)CARRIAGE_SPEED_MAX, (unsigned long)CARRIAGE_SPEED_DEFAULT, (double)CARRIAGE_RAMP_TIME_S);
+  Serial.printf("Carriage: %ld mA (live setting), %u microsteps, %.3f steps/mm (CALCULATED, not calibrated), travel limit %.0f mm, "
+                "seek %.0f mm/s (ramp %.2f s), speed %lu to %ld mm/s (live max; default %lu), manual-move acceleration %ld mm/s2 (live)\n",
+                (long)tv(tune::CAR_CURRENT), CARRIAGE_MICROSTEPS, (double)CARRIAGE_STEPS_PER_MM,
+                (double)CARRIAGE_MAX_TRAVEL_MM, (double)CARRIAGE_SEEK_SPEED_MMPS, (double)CARRIAGE_RAMP_TIME_S,
+                (unsigned long)CARRIAGE_SPEED_MIN, (long)tv(tune::CAR_SPEED_MAX), (unsigned long)CARRIAGE_SPEED_DEFAULT,
+                (long)tv(tune::CAR_MOVE_ACCEL));
   Serial.printf("Carriage DIR: towards IN = DIR %s (CARRIAGE_IN_IS_DIR_HIGH, unverified). Concurrent axes: %s\n",
                 CARRIAGE_IN_IS_DIR_HIGH ? "HIGH" : "LOW", CONCURRENT_AXES_ALLOWED ? "ALLOWED (untested)" : "no");
   Serial.printf("Carriage parking: hold %lu ms after each move, then disable; %lu ms from enable to the first step\n",
@@ -2021,6 +2266,8 @@ static int diagJson(char *buf, size_t n) {
 // running move on each moveTo() and reverses (decelerate, then back) if the new target is behind
 // (RampControl.cpp, RAMP_STATE_REVERSE). Only the speed is changed during the follow, never the
 // acceleration (repo rule, sketches 11/12): it is set once, to CARRIAGE_FOLLOW_ACCEL_MAX, at the start.
+// Sketch 15: to the live "Profile follower acceleration" (and the max speed and gain are the live settings),
+// snapshotted when the follow starts; plus the brake ceiling (profile.h).
 #if PROFILE_ENABLED
 
 static const char PROFILE_NOTICE_CAL[] = "Radius profile: press Calibrate radius first, or set the profile to Off";
@@ -2039,6 +2286,10 @@ profile::Mode pRunMode = profile::OFF;
 float pRunOuter = 0.0f, pRunInner = 0.0f;
 int32_t pBoomStart = 0, pBoomTarget = 0;
 profile::Feasibility pRunFeas;
+// Sketch 15: the live limits snapshotted when the follow begins (never changed during a run).
+float pRunVMax = (float)CARRIAGE_SPEED_MAX;          // mm/s
+float pRunAccel = CARRIAGE_FOLLOW_ACCEL_MAX;         // mm/s^2
+float pRunGain = PROFILE_TRACK_GAIN_PER_S;           // per s
 uint32_t pLastTickMs = 0;
 volatile float pMaxErrMm = 0.0f;         // largest tracking error of the run under way
 volatile float pLastMaxErrMm = -1.0f;    // of the last run (-1 = none yet)
@@ -2053,6 +2304,10 @@ static profile::Mode profileModeNow() {
   return profile::validMode((long)m) ? (profile::Mode)m : profile::OFF;
 }
 static bool profileWanted() { return profileModeNow() != profile::OFF; }
+static bool profileIdleForCarriage() { return pPhase == PP_IDLE; }   // sketch 15
+// Sketch 15: the live limits the feasibility check compares against (margin x max speed, margin x follow accel).
+static float profileLimitSpeed() { return tune::toValue(tune::MARGIN, tv(tune::MARGIN)) * (float)tv(tune::CAR_SPEED_MAX); }
+static float profileLimitAccel() { return tune::toValue(tune::MARGIN, tv(tune::MARGIN)) * (float)tv(tune::FOLLOW_ACCEL); }
 static bool profileArmFinishing() { return pPhase == PP_SETTLING; }
 
 // The carriage working range in mm (only meaningful while calibrated).
@@ -2068,12 +2323,14 @@ static profile::Pair profilePairNow() {
 static int32_t runTargetFor(Dir d) { return d == AWAY_FROM_HOME ? farPos() : homePos(); }   // as in startRunLeg()
 
 // Feasibility of the NEXT START from where the boom is now, with the current speed, ramp and preset.
+// Sketch 15: with the live limits and margin, and the boom speed START will really use (capped at the live top end).
 static profile::Feasibility profileFeasNext(profile::Mode m, float spanMm) {
   int32_t pos = stepper->getCurrentPosition();
   int32_t target = runTargetFor(runDir);
-  uint32_t hz = legSpeedHz.load(), rmp = rampTimeMs.load();
-  return profile::feasibilityCfg(m, spanMm, (float)absI(target - pos), (float)hz, (float)accelFor(hz, rmp),
-                                 shakeDepthNow(), (float)LEG_SPEED_MAX_HZ);
+  uint32_t hz = arcSpeedForMove(), rmp = rampTimeMs.load();
+  return profile::feasibility(m, spanMm, (float)absI(target - pos), (float)hz, (float)accelFor(hz, rmp),
+                              shakeDepthNow(), (float)arcMaxHzLive(), PROFILE_START_FRAC, PROFILE_END_FRAC,
+                              profileLimitSpeed(), profileLimitAccel());
 }
 
 static void profileNotice(const char *fmt, float a, float b, float c, float d, float e, float f) {
@@ -2088,8 +2345,24 @@ static void profileRefuse(const char *why) {
   Serial.printf("START refused: %s\n", why);
 }
 
-// Checks for a profile START (also repeated just before the boom starts). True = go.
-static bool profileChecks(profile::Mode m, profile::Pair &pair, profile::Feasibility &f) {
+// Sketch 15: Warn: START goes on, with the need, the limits and "the arm may lag the curve" on the page and serial.
+static void profileWarn(const profile::Feasibility &f, float span, bool print) {
+  int k = pNoticeIdx ^ 1;
+  snprintf(pNoticeBuf[k], sizeof(pNoticeBuf[k]),
+           "Radius profile WARNING: it needs %.0f mm/s and %.0f mm/s2 of the carriage, the limits are %.0f mm/s and %.0f mm/s2 "
+           "(margin x the live settings). Started anyway (feasibility check: Warn): the arm may lag the curve. Largest span "
+           "within the limits at this boom speed: %.1f mm (now %.1f mm).",
+           (double)f.needSpeedMmps, (double)f.needAccelMmps2, (double)f.limitSpeedMmps, (double)f.limitAccelMmps2,
+           (double)f.maxSpanMm, (double)span);
+  pNoticeIdx = k;
+  notice = pNoticeBuf[k];
+  if (print) Serial.println(pNoticeBuf[k]);
+}
+
+// Checks for a profile START (also repeated just before the boom starts, with repeat = true). True = go.
+// Sketch 15: the feasibility result is used according to the live "Profile feasibility check" setting
+// (Refuse = sketch 14, Warn = go with a warning, Off = not checked).
+static bool profileChecks(profile::Mode m, profile::Pair &pair, profile::Feasibility &f, bool repeat) {
   if (!cCalibrated) { profileRefuse(PROFILE_NOTICE_CAL); return false; }
   if (cState != C_PARKED && cState != C_HOLDING) { profileRefuse(PROFILE_NOTICE_BUSY); return false; }
   pair = profilePairNow();
@@ -2099,7 +2372,12 @@ static bool profileChecks(profile::Mode m, profile::Pair &pair, profile::Feasibi
     profileRefuse("Radius profile: the boom is already at the end this START travels to. Press HOME, or set the profile to Off");
     return false;
   }
-  if (!f.ok) {
+  profile::StartAnswer ans = profile::startAnswer((int)tv(tune::FEAS_MODE), f);
+  if (ans == profile::StartAnswer::GoWarn) {
+    profileWarn(f, pair.outer - pair.inner, !repeat);
+    return true;
+  }
+  if (ans == profile::StartAnswer::Refuse) {
     profileNotice("Radius profile refused: it needs %.0f mm/s and %.0f mm/s2 of the carriage, the limits are %.0f mm/s and "
                   "%.0f mm/s2. At this boom speed the largest span is %.1f mm (now %.1f mm). Reduce the span or the boom "
                   "speed, choose a calmer handheld feel, or set the profile to Off",
@@ -2123,7 +2401,7 @@ static void profileRequestStart() {
   profile::Mode m = profileModeNow();
   profile::Pair pair;
   profile::Feasibility f;
-  if (!profileChecks(m, pair, f)) return;
+  if (!profileChecks(m, pair, f, false)) return;
   pRunMode = m;
   pRunOuter = pair.outer;
   pRunInner = pair.inner;
@@ -2132,7 +2410,7 @@ static void profileRequestStart() {
   pLastEndErrMm = -1.0f;
   cPreposArrived = false;
   int32_t target = carriage::clampTarget(carriage::mmToSteps(profile::startRadius(m, pair.outer, pair.inner)), cTravelSteps);
-  uint32_t hz = carriage::speedHz((float)cSpeedMmps.load());
+  uint32_t hz = carriage::speedHz((float)cSpeedForMoveMmps());   // sketch 15: capped at the live max speed
   Serial.printf("RADIUS PROFILE: %s, Outer %.1f mm, Inner %.1f mm (from IN). Needs %.1f mm/s, %.0f mm/s2 (limits %.0f, %.0f); "
                 "T_active %.2f s. Positioning the arm at %.1f mm first.\n",
                 profile::MODE_NAMES[m], (double)pair.outer, (double)pair.inner, (double)f.needSpeedMmps,
@@ -2153,7 +2431,7 @@ static void profileStartBoom() {
   if (!calibrated || !isStationaryState()) { profileEnd("not started: the boom is no longer at rest"); return; }
   profile::Pair pair;
   profile::Feasibility f;
-  if (!profileChecks(pRunMode, pair, f)) { profileEnd("not started: the checks failed after positioning (see the message)"); return; }
+  if (!profileChecks(pRunMode, pair, f, true)) { profileEnd("not started: the checks failed after positioning (see the message)"); return; }
   pRunFeas = f;   // the outer / inner snapshot from START is kept
   pBoomStart = stepper->getCurrentPosition();
   pBoomTarget = runTargetFor(runDir);
@@ -2161,7 +2439,16 @@ static void profileStartBoom() {
   if (state != S_MOVING) { profileEnd("not started: the boom move was rejected"); return; }
   // The carriage is in C_HOLDING with its motor on and at rest: set the follow acceleration now (never again
   // during the follow), then follow.
-  stepper2->setAcceleration((int32_t)(CARRIAGE_FOLLOW_ACCEL_MAX * CARRIAGE_STEPS_PER_MM));
+  // Sketch 15: the live max speed, follow acceleration and gain, snapshotted here for the whole run.
+  pRunVMax = carriage::stepsToMm((int32_t)cCapHz(tune::carriageMaxHz(tv(tune::CAR_SPEED_MAX))));
+  if (pRunVMax > (float)tv(tune::CAR_SPEED_MAX)) pRunVMax = (float)tv(tune::CAR_SPEED_MAX);
+  pRunAccel = (float)tv(tune::FOLLOW_ACCEL);
+  pRunGain = tune::toValue(tune::TRACK_GAIN, tv(tune::TRACK_GAIN));
+  cMoveAccel = carriage::accelStepsFor(pRunAccel);
+  cMoveHz = carriage::speedHz(pRunVMax);
+  cStatBegin("profile run", carriage::speedHz(PROFILE_FOLLOW_MIN_MMPS), cMoveAccel);
+  cStatCur.maxErrMm = 0.0f;
+  stepper2->setAcceleration(cMoveAccel);   // was CARRIAGE_FOLLOW_ACCEL_MAX x steps/mm
   stepper2->setSpeedInHz(carriage::speedHz(PROFILE_FOLLOW_MIN_MMPS));
   cBeginLeg(pRunMode == profile::IN_OUT ? C_TOWARD_OUT : C_TOWARD_IN);   // the first way it will move
   cPurpose = CP_FOLLOW;
@@ -2170,8 +2457,10 @@ static void profileStartBoom() {
   pMaxErrMm = 0.0f;
   pLastTickMs = millis() - PROFILE_UPDATE_MS;   // first update on this pass
   pPhase = PP_FOLLOWING;
-  Serial.printf("RADIUS PROFILE: following, boom %ld -> %ld steps, carriage active from %.0f %% to %.0f %% of the move.\n",
-                (long)pBoomStart, (long)pBoomTarget, PROFILE_START_FRAC * 100.0, PROFILE_END_FRAC * 100.0);
+  Serial.printf("RADIUS PROFILE: following, boom %ld -> %ld steps, carriage active from %.0f %% to %.0f %% of the move. "
+                "Limits for this run: %.0f mm/s, %.0f mm/s2, gain %.1f per s.\n",
+                (long)pBoomStart, (long)pBoomTarget, PROFILE_START_FRAC * 100.0, PROFILE_END_FRAC * 100.0,
+                (double)pRunVMax, (double)pRunAccel, (double)pRunGain);
 }
 
 // One follow update.
@@ -2187,15 +2476,21 @@ static void profileFollowTick() {
   float posMm = carriage::stepsToMm(cpos);
   float err = fabsf(rDes - posMm);
   if (err > pMaxErrMm) pMaxErrMm = err;
-  profile::FollowCmd c = profile::followCommand(rDes, vff, posMm, pRunInner, pRunOuter, PROFILE_TRACK_GAIN_PER_S,
-                                                PROFILE_FOLLOW_MIN_MMPS, (float)CARRIAGE_SPEED_MAX,
-                                                CARRIAGE_FOLLOW_ACCEL_MAX, PROFILE_LEAD_BRAKING_FACTOR);
+  cStatCur.maxErrMm = pMaxErrMm;   // sketch 15
+  // Sketch 15: the run's snapshot of the live limits (was the config.h constants), and the brake ceiling fed with
+  // the carriage's current speed, so an over-limit profile (Warn / Off) can still always stop inside the band.
+  float vNowMmps = carriage::stepsToMm(1) * (float)stepper2->getCurrentSpeedInMilliHz(false) / 1000.0f;
+  profile::FollowCmd c = profile::followCommand(rDes, vff, posMm, pRunInner, pRunOuter, pRunGain,
+                                                PROFILE_FOLLOW_MIN_MMPS, pRunVMax,
+                                                pRunAccel, PROFILE_LEAD_BRAKING_FACTOR, vNowMmps, PROFILE_FOLLOW_LATENCY_S);
   int32_t target = carriage::clampTarget(carriage::mmToSteps(c.targetMm), cTravelSteps);
   if (target != cpos) {
     CDir d = target > cpos ? C_TOWARD_OUT : C_TOWARD_IN;
     if (d != cMoveDir) cBeginLeg(d);   // the sensor checks follow the direction of travel
   }
-  stepper2->setSpeedInHz(carriage::speedHz(c.speedMmps));   // speed only: the acceleration is never changed here
+  uint32_t cmdHz = carriage::speedHz(c.speedMmps);
+  if ((float)cmdHz > cStatCur.peakCmdHz) cStatCur.peakCmdHz = (float)cmdHz;   // sketch 15
+  stepper2->setSpeedInHz(cmdHz);   // speed only: the acceleration is never changed here
   if (stepper2->moveTo(target) != MOVE_OK) {
     cFault("carriage moveTo() was rejected by FastAccelStepper during the radius profile");
   }
@@ -2208,7 +2503,12 @@ static void profileSettle() {
   pLastEndErrMm = fabsf(endR - carriage::stepsToMm(cpos));
   int32_t target = carriage::clampTarget(carriage::mmToSteps(endR), cTravelSteps);
   if (target != cpos) cBeginLeg(target > cpos ? C_TOWARD_OUT : C_TOWARD_IN);
-  stepper2->setSpeedInHz(carriage::speedHz((float)cSpeedMmps.load()));   // speed only (acceleration unchanged)
+  // Speed only (acceleration unchanged). Sketch 15: the manual speed capped at this run's max speed.
+  float settleMmps = (float)cSpeedForMoveMmps();
+  if (settleMmps > pRunVMax) settleMmps = pRunVMax;
+  uint32_t settleHz = carriage::speedHz(settleMmps);
+  if ((float)settleHz > cStatCur.peakCmdHz) cStatCur.peakCmdHz = (float)settleHz;
+  stepper2->setSpeedInHz(settleHz);
   if (stepper2->moveTo(target) != MOVE_OK) {
     cFault("carriage moveTo() was rejected by FastAccelStepper at the end of the radius profile");
     return;
@@ -2297,8 +2597,8 @@ static int profileJson(char *buf, size_t n) {
            cal ? (double)pRangeLo() : 0.0, cal ? (double)pRangeHi() : (double)CARRIAGE_MAX_TRAVEL_MM,
            (double)PROFILE_MIN_SPAN_MM, (double)(PROFILE_START_FRAC * 100.0f), (double)(PROFILE_END_FRAC * 100.0f), PPHASE_NAMES[ph],
            haveF && f.valid ? 1 : 0, haveF && f.ok ? 1 : 0, haveF ? (double)f.needSpeedMmps : 0.0,
-           (double)(PROFILE_SPEED_MARGIN * CARRIAGE_SPEED_MAX), haveF ? (double)f.needAccelMmps2 : 0.0,
-           (double)(PROFILE_SPEED_MARGIN * CARRIAGE_FOLLOW_ACCEL_MAX), haveF ? (double)(f.maxSpanMm > 9999.0f ? 9999.0f : f.maxSpanMm) : 0.0,
+           (double)(haveF ? f.limitSpeedMmps : profileLimitSpeed()), haveF ? (double)f.needAccelMmps2 : 0.0,
+           (double)(haveF ? f.limitAccelMmps2 : profileLimitAccel()), haveF ? (double)(f.maxSpanMm > 9999.0f ? 9999.0f : f.maxSpanMm) : 0.0,
            ph != PP_IDLE ? 1 : 0, (double)pMaxErrMm, (double)pLastMaxErrMm, (double)pLastEndErrMm, (const char *)pLastOutcome);
 }
 
@@ -2327,14 +2627,342 @@ static void profileSerialMode(bool off) {
   Serial.printf("Radius profile: %s (applies at the next START)\n", profile::MODE_NAMES[m]);
 }
 
+#else
+static bool profileIdleForCarriage() { return true; }   // sketch 15: no profile compiled
 #endif  // PROFILE_ENABLED
+
+// ======================= Live tuning (sketch 15) =======================
+// The settings live in tuneVal[] (tune.h stored units). The web task validates and stores new values; loop()
+// does everything that touches hardware or flash, and only while both motors are at rest:
+//   - Save settings / Restore defaults (NVS): requested by the web task, done (or refused) by tuneLoop(), so a
+//     flash write can never overlap a move that loop() starts.
+//   - Motor currents: written over UART when the live value differs from the one last written, then read back.
+//   - Driver flags: each driver's IOIN / GSTAT / DRV_STATUS read at most once per TUNE_DRIVER_POLL_MS.
+// At most one UART job per loop() pass. Never while either motor moves, a radius profile runs or OTA runs.
+
+Preferences prefs;
+std::atomic<bool> tuneSaveRequested(false);
+std::atomic<bool> tuneRestoreRequested(false);
+std::atomic<int32_t> tuneSaved[tune::KEY_COUNT];   // what NVS holds (the defaults when nothing is stored)
+volatile bool tuneStored = false;                  // NVS holds values with the current layout version
+const char *volatile tuneMsg = "";                 // a string literal or one of tuneMsgBuf (no quotes in it)
+// Two buffers for loop() ([0], [1]) and two for the web task ([2], [3]), so neither writes one the other may be reading.
+char tuneMsgBuf[4][240];
+int tuneMsgIdxLoop = 0, tuneMsgIdxWeb = 2;
+// Driver flags readout: [0] = arc, [1] = carriage. Written by loop() only; text double-buffered.
+volatile bool dfHave[2] = { false, false };
+volatile bool dfOk[2] = { false, false };
+volatile uint8_t dfGstat[2] = { 0, 0 };
+volatile uint32_t dfDrv[2] = { 0, 0 };
+volatile uint32_t dfAtMs[2] = { 0, 0 };
+char dfText[2][2][200];
+volatile int dfTextIdx[2] = { 0, 0 };
+uint32_t tunePollMs = 0;
+int tunePollNext = 0;
+
+// fromLoop: true when called by loop() (the message is also printed), false from the web task.
+static void tuneSetMsg(bool fromLoop, const char *fmt, ...) {
+  int &idx = fromLoop ? tuneMsgIdxLoop : tuneMsgIdxWeb;
+  int k = idx ^ 1;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(tuneMsgBuf[k], sizeof(tuneMsgBuf[k]), fmt, ap);
+  va_end(ap);
+  for (char *p = tuneMsgBuf[k]; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';   // JSON-safe
+  idx = k;
+  tuneMsg = tuneMsgBuf[k];
+  if (fromLoop) Serial.printf("TUNING: %s\n", tuneMsgBuf[k]);
+}
+
+// Both motors at rest, for flash writes (tune.h has the rule; axes switched off count as at rest).
+static bool arcAtRestForTune() {
+  if (!ENABLE_ARC_AXIS) return true;
+  return !arcMoving() && !(stepper && stepper->isRunning());
+}
+static tune::Rest tuneRest() {
+  return tune::flashWriteAnswer(otaActive.load(), arcAtRestForTune(), ENABLE_CARRIAGE_AXIS ? (CState)cState : C_IDLE,
+                                ENABLE_CARRIAGE_AXIS && stepper2 && stepper2->isRunning(), profileIdleForCarriage());
+}
+static bool tuneUartOk() {
+  return tune::uartAllowed(otaActive.load(), arcAtRestForTune(), ENABLE_CARRIAGE_AXIS ? (CState)cState : C_IDLE,
+                           ENABLE_CARRIAGE_AXIS && stepper2 && stepper2->isRunning(), profileIdleForCarriage());
+}
+static bool tuneUnsaved() {
+  for (int k = 0; k < tune::KEY_COUNT; k++) if (tuneVal[k].load() != tuneSaved[k].load()) return true;
+  return false;
+}
+
+// At boot, before the drivers are configured (they use the current settings). Reading NVS is not a write.
+static void tuneLoadAtBoot() {
+  int32_t raw[tune::KEY_COUNT];
+  bool have[tune::KEY_COUNT];
+  bool haveVer = false;
+  uint32_t ver = 0;
+  for (int k = 0; k < tune::KEY_COUNT; k++) { raw[k] = 0; have[k] = false; }
+  if (prefs.begin(TUNE_NVS_NAMESPACE, true)) {   // read-only; fails if the namespace was never written
+    haveVer = prefs.isKey("ver");
+    if (haveVer) ver = prefs.getUInt("ver", 0);
+    for (int k = 0; k < tune::KEY_COUNT; k++) {
+      have[k] = prefs.isKey(tune::DEFS[k].key);
+      if (have[k]) raw[k] = prefs.getInt(tune::DEFS[k].key, 0);
+    }
+    prefs.end();
+  }
+  tune::Settings s;
+  tune::LoadResult r = tune::load(haveVer, ver, raw, have, s);
+  for (int k = 0; k < tune::KEY_COUNT; k++) { tuneVal[k].store(s.v[k]); tuneSaved[k].store(s.v[k]); }
+  tuneStored = r.versionOk && r.used > 0;
+  if (!haveVer) Serial.println("Tuning: no saved settings in NVS: sketch 14 defaults.");
+  else if (!r.versionOk) Serial.printf("Tuning: saved settings have layout version %lu, not %lu: IGNORED, sketch 14 defaults.\n",
+                                       (unsigned long)ver, (unsigned long)TUNE_LAYOUT_VERSION);
+  else Serial.printf("Tuning: %d saved settings loaded from NVS (%d clamped to their TUNE ranges).\n", r.used, r.clamped);
+}
+
+static void tuneSaveNow() {
+  tune::Rest r = tuneRest();
+  if (r != tune::Rest::Ok) {
+    tuneSetMsg(true, "Save refused: %s. Wait until both motors are at rest, then press Save settings again.", tune::restText(r));
+    return;
+  }
+  bool ok = prefs.begin(TUNE_NVS_NAMESPACE, false);
+  if (ok) {
+    for (int k = 0; k < tune::KEY_COUNT; k++) ok = prefs.putInt(tune::DEFS[k].key, tuneVal[k].load()) == sizeof(int32_t) && ok;
+    ok = prefs.putUInt("ver", TUNE_LAYOUT_VERSION) == sizeof(uint32_t) && ok;   // the version last: a cut-off save stays unused
+    prefs.end();
+  }
+  if (!ok) {
+    tuneSetMsg(true, "Save FAILED: NVS write error. The live settings are unchanged; the stored ones may be incomplete.");
+    return;
+  }
+  for (int k = 0; k < tune::KEY_COUNT; k++) tuneSaved[k].store(tuneVal[k].load());
+  tuneStored = true;
+  tuneSetMsg(true, "Settings saved (they are loaded at the next boot).");
+}
+
+static void tuneRestoreNow() {
+  tune::Rest r = tuneRest();
+  if (r != tune::Rest::Ok) {
+    tuneSetMsg(true, "Restore defaults refused: %s. Wait until both motors are at rest, then try again.", tune::restText(r));
+    return;
+  }
+  bool ok = prefs.begin(TUNE_NVS_NAMESPACE, false);
+  if (ok) {
+    ok = prefs.clear();
+    prefs.end();
+  }
+  for (int k = 0; k < tune::KEY_COUNT; k++) { tuneVal[k].store(tune::DEFS[k].def); tuneSaved[k].store(tune::DEFS[k].def); }
+  tuneStored = false;
+  if (cSpeedMmps.load() > (uint32_t)tv(tune::CAR_SPEED_MAX)) cSpeedMmps.store((uint32_t)tv(tune::CAR_SPEED_MAX));
+  tuneSetMsg(true, ok ? "Defaults restored (sketch 14 values) and the stored settings cleared."
+                      : "Defaults restored for now, but clearing NVS FAILED: the old values may load at the next boot.");
+}
+
+// Write a motor current over UART and read it back. True if the driver acknowledged the write (its IFCNT
+// write counter moved, and the reads had no CRC error). Blocks for a few ms.
+static bool tuneWriteCurrent(TMC2208Stepper &d, uint16_t mA, int32_t &readBack) {
+  uint8_t before = d.IFCNT();
+  bool okBefore = !d.CRCerror;
+  d.rms_current(mA);
+  uint8_t after = d.IFCNT();
+  bool okAfter = !d.CRCerror;
+  readBack = d.rms_current();
+  return okBefore && okAfter && after != before;
+}
+
+// One UART job: a pending current first (arc, then carriage), else the next driver's flags if it is due.
+static void tuneUartService() {
+  if (!tuneUartOk()) return;
+  if (ENABLE_ARC_AXIS && state != S_DRIVER_FAIL && tv(tune::ARC_CURRENT) != arcCurrentWritten) {
+    int32_t want = tv(tune::ARC_CURRENT), rb = -1;
+    bool ack = tuneWriteCurrent(driver, (uint16_t)want, rb);
+    arcCurrentWritten = want;
+    arcCurrentRead = rb;
+    arcCurrentAck = ack;
+    tuneSetMsg(true, "Arc motor current written: %ld mA, the driver reports %ld mA%s.", (long)want, (long)rb,
+               ack ? "" : " (NO write acknowledged: check the UART)");
+    return;
+  }
+  if (ENABLE_CARRIAGE_AXIS && driver2 && tv(tune::CAR_CURRENT) != cCurrentWritten) {
+    int32_t want = tv(tune::CAR_CURRENT), rb = -1;
+    bool ack = tuneWriteCurrent(*driver2, (uint16_t)want, rb);
+    cCurrentWritten = want;
+    cCurrentRead = rb;
+    cCurrentAck = ack;
+    tuneSetMsg(true, "Carriage motor current written: %ld mA, the driver reports %ld mA%s.", (long)want, (long)rb,
+               ack ? "" : " (NO write acknowledged: check the UART)");
+    return;
+  }
+  // Each driver at most once per TUNE_DRIVER_POLL_MS: alternate, one every half period.
+  uint32_t now = millis();
+  if (now - tunePollMs < TUNE_DRIVER_POLL_MS / 2) return;
+  tunePollMs = now;
+  int i = tunePollNext;
+  tunePollNext ^= 1;
+  TMC2208Stepper *d = nullptr;
+  if (i == 0 && ENABLE_ARC_AXIS && state != S_DRIVER_FAIL) d = &driver;
+  if (i == 1 && ENABLE_CARRIAGE_AXIS && driver2) d = driver2;
+  if (!d) return;
+  uint8_t g = 0;
+  uint32_t v = 0;
+  bool ok = readDriverFlags(*d, g, v);
+  int k = dfTextIdx[i] ^ 1;
+  diag::describe(ok, g, v, dfText[i][k], sizeof(dfText[i][k]) - 1);
+  dfTextIdx[i] = k;
+  dfOk[i] = ok;
+  dfGstat[i] = g;
+  dfDrv[i] = v;
+  dfAtMs[i] = now;
+  dfHave[i] = true;
+}
+
+// Keep the speed sliders inside the live top ends, but only between moves (loop() reads them when a move
+// starts; changing legSpeedHz during an arc move would be a live speed change).
+static void tuneClampSliders() {
+  if (ENABLE_ARC_AXIS && arcAtRestForTune()) {
+    uint32_t mx = arcMaxHzLive();
+    if (legSpeedHz.load() > mx) legSpeedHz.store(mx);
+  }
+  uint32_t cmx = (uint32_t)tv(tune::CAR_SPEED_MAX);
+  if (cSpeedMmps.load() > cmx) cSpeedMmps.store(cmx);   // read only when a carriage move starts
+}
+
+static void tuneLoop() {
+  if (tuneSaveRequested.exchange(false)) tuneSaveNow();
+  if (tuneRestoreRequested.exchange(false)) tuneRestoreNow();
+  tuneClampSliders();
+  tuneUartService();
+}
+
+// Highest temperature threshold the driver reports (0, 120, 143, 150 or 157 degrees C).
+static int dfThreshold(uint32_t v) {
+  if (v & diag::DRV_T157) return 157;
+  if (v & diag::DRV_T150) return 150;
+  if (v & diag::DRV_T143) return 143;
+  if (v & diag::DRV_T120) return 120;
+  return 0;
+}
+static const char *dfTextNow(int i) { return dfHave[i] ? dfText[i][dfTextIdx[i]] : ""; }
+
+// Status JSON fragment (starts with a comma, no closing brace).
+static int tuneJson(char *buf, size_t n) {
+  size_t len = 0;
+  int w = snprintf(buf, n, ",\"tv\":[");
+  if (w < 0 || (size_t)w >= n) return -1;
+  len = (size_t)w;
+  for (int k = 0; k < tune::KEY_COUNT; k++) {
+    w = snprintf(buf + len, n - len, "%s%ld", k ? "," : "", (long)tuneVal[k].load());
+    if (w < 0 || (size_t)w >= n - len) return -1;
+    len += (size_t)w;
+  }
+  tune::Rest r = tuneRest();
+  bool cRun = cStatRunning;
+  int li = cStatLastIdx;
+  const CStat &L = cStatLast[li];
+  const CStat &C = cStatCur;
+  float spm = CARRIAGE_STEPS_PER_MM;
+  uint32_t now = millis();
+  w = snprintf(buf + len, n - len,
+      "],\"tunsaved\":%d,\"tstored\":%d,\"tmsg\":\"%s\",\"trest\":%d,\"trestwhy\":\"%s\",\"tota\":%d,"
+      "\"tamax\":%lu,\"talib\":%lu,\"tcmaxhz\":%lu,\"tclib\":%lu,"
+      "\"tacw\":%ld,\"tacr\":%ld,\"taca\":%d,\"tccw\":%ld,\"tccr\":%ld,\"tcca\":%d,"
+      "\"tdah\":%d,\"tdaok\":%d,\"tdaage\":%lu,\"tdaotpw\":%d,\"tdaot\":%d,\"tdat\":%d,\"tdacs\":%lu,\"tdatxt\":\"%s\","
+      "\"tdch\":%d,\"tdcok\":%d,\"tdcage\":%lu,\"tdcotpw\":%d,\"tdcot\":%d,\"tdct\":%d,\"tdccs\":%lu,\"tdctxt\":\"%s\","
+      "\"tsh\":%d,\"tsk\":\"%s\",\"tspk\":%.1f,\"tscmd\":%.1f,\"tsacc\":%.0f,\"tsacce\":%.0f,\"tserr\":%.2f,"
+      "\"trn\":%d,\"trk\":\"%s\",\"trpk\":%.1f,\"trcmd\":%.1f,\"tracc\":%.0f,\"tracce\":%.0f,\"trerr\":%.2f,"
+      "\"tck\":\"%s\",\"tckd\":%.2f,\"tckds\":%ld,\"tckt\":%.2f,\"tckl\":%d,\"tckw\":%.2f",
+      tuneUnsaved() ? 1 : 0, tuneStored ? 1 : 0, (const char *)tuneMsg, r == tune::Rest::Ok ? 1 : 0, tune::restText(r),
+      otaActive.load() ? 1 : 0,
+      (unsigned long)arcMaxHzLive(), stepper ? (unsigned long)stepper->getMaxSpeedInHz() : 0UL,
+      (unsigned long)tune::carriageMaxHz(tv(tune::CAR_SPEED_MAX)), stepper2 ? (unsigned long)stepper2->getMaxSpeedInHz() : 0UL,
+      (long)arcCurrentWritten, (long)arcCurrentRead, arcCurrentAck ? 1 : 0,
+      (long)cCurrentWritten, (long)cCurrentRead, cCurrentAck ? 1 : 0,
+      dfHave[0] ? 1 : 0, dfOk[0] ? 1 : 0, dfHave[0] ? (unsigned long)((now - dfAtMs[0]) / 1000) : 0UL,
+      (dfDrv[0] & diag::DRV_OTPW) ? 1 : 0, (dfDrv[0] & diag::DRV_OT) ? 1 : 0, dfThreshold(dfDrv[0]),
+      (unsigned long)((dfDrv[0] >> 16) & 0x1F), dfTextNow(0),
+      dfHave[1] ? 1 : 0, dfOk[1] ? 1 : 0, dfHave[1] ? (unsigned long)((now - dfAtMs[1]) / 1000) : 0UL,
+      (dfDrv[1] & diag::DRV_OTPW) ? 1 : 0, (dfDrv[1] & diag::DRV_OT) ? 1 : 0, dfThreshold(dfDrv[1]),
+      (unsigned long)((dfDrv[1] >> 16) & 0x1F), dfTextNow(1),
+      cStatHaveLast ? 1 : 0, L.kind, (double)(L.peakHz / spm), (double)(L.peakCmdHz / spm), (double)(L.accelSet / spm),
+      (double)(L.peakAccelEst / spm), (double)L.maxErrMm,
+      cRun ? 1 : 0, cRun ? C.kind : "", (double)(C.peakHz / spm), (double)(C.peakCmdHz / spm), (double)(C.accelSet / spm),
+      (double)(C.peakAccelEst / spm), (double)C.maxErrMm,
+      CK_NAMES[ckState], (double)carriage::stepsToMm(ckDiffSteps), (long)ckDiffSteps, (double)carriage::stepsToMm(ckTripSteps),
+      tune::stepsLost(ckDiffSteps) ? 1 : 0, (double)CARRIAGE_STEP_CHECK_WARN_MM);
+  if (w < 0 || (size_t)w >= n - len) return -1;
+  return (int)(len + (size_t)w);
+}
+
+static void printDriverFlagsLine(int i, const char *name) {
+  if (!dfHave[i]) {
+    Serial.printf("  %s driver flags: not read yet (read only while both motors are at rest)\n", name);
+    return;
+  }
+  uint32_t v = dfDrv[i];
+  Serial.printf("  %s driver flags (%lu s ago): %s  otpw %d, ot %d, highest threshold %d C, cs_actual %lu\n", name,
+                (unsigned long)((millis() - dfAtMs[i]) / 1000), dfTextNow(i), (v & diag::DRV_OTPW) ? 1 : 0,
+                (v & diag::DRV_OT) ? 1 : 0, dfThreshold(v), (unsigned long)((v >> 16) & 0x1F));
+}
+
+// '?' (readouts) and 't' (settings, readouts and the config.h lines).
+static void printTuning(bool full) {
+  Serial.println();
+  Serial.printf("TUNING (sketch 15): %s%s\n", tuneStored ? "settings stored in NVS" : "nothing stored in NVS (defaults at boot)",
+                tuneUnsaved() ? ", live settings NOT saved" : "");
+  if (full) {
+    for (int k = 0; k < tune::KEY_COUNT; k++) {
+      const tune::Def &d = tune::DEFS[k];
+      if (k == tune::FEAS_MODE) {
+        Serial.printf("  %-34s %s   (default %s)\n", d.label, tune::FEAS_NAMES[tv(tune::FEAS_MODE)], tune::FEAS_NAMES[d.def]);
+      } else {
+        int dec = d.scale == 1 ? 0 : (d.scale == 100 ? 2 : 1);
+        Serial.printf("  %-34s %.*f %s   (default %.*f, range %.*f to %.*f)\n", d.label, dec, (double)tune::toValue(k, tuneVal[k].load()),
+                      d.unit, dec, (double)tune::toValue(k, d.def), dec, (double)tune::toValue(k, d.min), dec, (double)tune::toValue(k, d.max));
+      }
+    }
+    Serial.printf("  arc speed slider top end %lu steps/s (FastAccelStepper allows %lu), carriage max %lu steps/s\n",
+                  (unsigned long)arcMaxHzLive(), stepper ? (unsigned long)stepper->getMaxSpeedInHz() : 0UL,
+                  (unsigned long)tune::carriageMaxHz(tv(tune::CAR_SPEED_MAX)));
+  }
+  Serial.printf("  currents: arc set %ld mA, written %ld, driver reports %ld%s; carriage set %ld mA, written %ld, driver reports %ld%s\n",
+                (long)tv(tune::ARC_CURRENT), (long)arcCurrentWritten, (long)arcCurrentRead,
+                tv(tune::ARC_CURRENT) != arcCurrentWritten ? " (PENDING: written when both motors are at rest)" : (arcCurrentAck ? "" : " (write NOT acknowledged)"),
+                (long)tv(tune::CAR_CURRENT), (long)cCurrentWritten, (long)cCurrentRead,
+                tv(tune::CAR_CURRENT) != cCurrentWritten ? " (PENDING)" : (cCurrentAck ? "" : " (write NOT acknowledged)"));
+  if (ENABLE_ARC_AXIS) printDriverFlagsLine(0, "arc");
+  if (ENABLE_CARRIAGE_AXIS) printDriverFlagsLine(1, "carriage");
+  if (cStatHaveLast) {
+    const CStat &L = cStatLast[cStatLastIdx];
+    float spm = CARRIAGE_STEPS_PER_MM;
+    Serial.printf("  last carriage move (%s): peak speed %.1f mm/s (sampled), peak speed command %.1f mm/s, acceleration setting %.0f mm/s2, "
+                  "peak acceleration %.0f mm/s2 (estimated)", L.kind, (double)(L.peakHz / spm), (double)(L.peakCmdHz / spm),
+                  (double)(L.accelSet / spm), (double)(L.peakAccelEst / spm));
+    if (L.maxErrMm >= 0.0f) Serial.printf(", largest tracking error %.2f mm", (double)L.maxErrMm);
+    Serial.println();
+  }
+  if (ckState != CK_NONE) {
+    Serial.printf("  check carriage steps: %s", CK_NAMES[ckState]);
+    if (ckState == CK_DONE) Serial.printf(", difference %ld steps = %.2f mm (%s)", (long)ckDiffSteps, (double)carriage::stepsToMm(ckDiffSteps),
+                                          tune::stepsLost(ckDiffSteps) ? "STEPS LOST" : "no steps lost");
+    Serial.println();
+  }
+  if (*(const char *)tuneMsg) Serial.printf("  last message: %s\n", (const char *)tuneMsg);
+  if (full) {
+    tune::Settings s;
+    for (int k = 0; k < tune::KEY_COUNT; k++) s.v[k] = tuneVal[k].load();
+    char buf[1400];
+    if (tune::configText(s, buf, sizeof(buf)) > 0) {
+      Serial.println("Settings for config.h:");
+      Serial.print(buf);
+    }
+  }
+}
 
 // ---- Web ----
 
 const char PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html><html><head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Boom (14)</title>
+<title>Boom (15)</title>
 <style>
   body { font-family: sans-serif; text-align: center; margin: 1.5em; }
   button { border: 0; border-radius: 0.3em; color: #fff; background: #888; }
@@ -2382,8 +3010,26 @@ const char PAGE[] PROGMEM = R"rawliteral(
   .pbad { color: #b71c1c; font-weight: bold; }
   .dfault { color: #b71c1c; font-weight: bold; }
   #ver { color: #777; font-size: 0.8em; line-height: 1.5; margin-top: 2em; white-space: pre-line; }
+  #tunesec h3 { margin: 1.2em 0 0.2em; text-align: left; border-bottom: 1px solid #ddd; }
+  .tval { font-size: 1.6em; }
+  .tdef { color: #777; }
+  .tinfo { color: #555; line-height: 1.5; margin: 0.4em 0; text-align: left; }
+  .tfeas { display: flex; gap: 0.5em; margin-top: 0.5em; }
+  .tfeas button { flex: 1; min-height: 56px; font-size: 1.2em; padding: 0.7em 0.1em; touch-action: manipulation; }
+  .tfeas button.on { background: #37474f; outline: 4px solid #102027; font-weight: bold; }
+  .tbig { display: block; width: 100%; font-size: 1.5em; padding: 0.8em 0.2em; margin: 0.5em 0; touch-action: manipulation; }
+  #tcheck { background: #00796b; }
+  #tsave { background: #2a8a2a; }
+  #trestore { background: #ef6c00; }
+  #tcfg { background: #455a64; }
+  #trow { display: flex; gap: 1em; }
+  #trow button { flex: 1; }
+  #tnote { color: #555; margin: 0.5em 0; }
+  #tmsg { color: #0d47a1; margin: 0.5em 0; min-height: 1.4em; }
+  #tcfgtxt { width: 100%; font-family: monospace; font-size: 0.8em; display: none; }
+  .tbad { color: #b71c1c; font-weight: bold; }
 </style></head><body>
-<h1>Boom (14)</h1>
+<h1>Boom (15, tuning)</h1>
 <div id="arcsec">
 <div id="msg">Connecting...</div>
 <button id="go" disabled>...</button>
@@ -2454,6 +3100,32 @@ const char PAGE[] PROGMEM = R"rawliteral(
 <div id="diagsec" class="sec">
   <h2>Drivers (DIAG)</h2>
   <div id="dinfo">-</div>
+</div>
+<div id="tunesec" class="sec">
+  <h2>Tuning</h2>
+  <div id="tnote">Speed and acceleration settings take effect at the start of the next move, never during one.
+  Motor currents are written to the drivers only when both motors are at rest. Greyed out while a move is running.
+  Start low, raise one setting at a time, and run Check carriage steps after each change.</div>
+  <div id="tmsg"></div>
+  <h3>Carriage</h3>
+  <div id="tg0"></div>
+  <div id="tcinfo" class="tinfo"></div>
+  <button id="tcheck" class="tbig" disabled>Check carriage steps</button>
+  <div id="tckres" class="tinfo"></div>
+  <h3>Radius profile</h3>
+  <div id="tg1"></div>
+  <div id="tpinfo" class="tinfo"></div>
+  <h3>Arc</h3>
+  <div id="tg2"></div>
+  <div id="tainfo" class="tinfo"></div>
+  <h3>Driver temperature and fault flags</h3>
+  <div id="tdinfo" class="tinfo">-</div>
+  <div id="trow">
+    <button id="tsave" class="tbig" disabled>Save settings</button>
+    <button id="trestore" class="tbig" disabled>Restore defaults</button>
+  </div>
+  <button id="tcfg" class="tbig">Settings for config.h</button>
+  <textarea id="tcfgtxt" readonly rows="12"></textarea>
 </div>
 <div id="ver"></div>
 <script>
@@ -2581,6 +3253,7 @@ function render(s, fromPoll) {
   renderCar(s);
   renderProf(s, fromPoll);
   renderDiag(s);
+  renderTune(s);
   document.getElementById('notice').textContent = s.notice;
   var info = 'Home: ' + s.home + ' end | up ' + s.up + ' s';
   if (s.cal) {
@@ -2828,11 +3501,14 @@ function renderProf(s, fromPoll) {
   else {
     f.textContent = '';
     var a = document.createElement('div');
-    a.textContent = 'Span ' + span + ' mm needs a peak carriage speed of ' + s.pneedv.toFixed(1) + ' mm/s (limit ' +
+    a.textContent = 'Span ' + span + ' mm needs a peak carriage speed of ' + s.pneedv.toFixed(1) + ' mm/s (margin x live limit ' +
       s.plimv.toFixed(0) + ') and ' + s.pneeda + ' mm/s² (limit ' + s.plima + ') for ' + forWhat + '.';
     var b = document.createElement('div');
-    if (s.pok) b.textContent = 'OK. Largest span at this boom speed: ' + s.pmaxspan.toFixed(1) + ' mm.';
-    else { b.textContent = 'TOO FAST: START will be refused. Largest span at this boom speed: ' + s.pmaxspan.toFixed(1) + ' mm.'; b.className = 'pbad'; }
+    var fm = feasMode(s);   // sketch 15: 0 Refuse, 1 Warn, 2 Off
+    var big = ' Largest span within the limits at this boom speed: ' + s.pmaxspan.toFixed(1) + ' mm.';
+    if (s.pok) b.textContent = 'OK.' + big;
+    else if (fm === 0) { b.textContent = 'TOO FAST: START will be refused (feasibility check: Refuse).' + big; b.className = 'pbad'; }
+    else { b.textContent = 'Over the limits: START is allowed (feasibility check: ' + (fm === 1 ? 'Warn' : 'Off') + '), the arm may lag the curve.' + big; b.className = 'pbad'; }
     f.appendChild(a); f.appendChild(b);
   }
   var e = document.getElementById('perr');
@@ -2855,6 +3531,179 @@ pin.addEventListener('input', function () { draggingPI = true; piv.textContent =
 pin.addEventListener('change', function () {
   fetch('/profile?inner=' + pin.value).then(function () { draggingPI = false; poll(); }, function () { draggingPI = false; });
 });
+// ---- Tuning (sketch 15) ----
+var tinfo = null, tRows = [], tFeasBtns = [], tDrag = {};
+var tcheck = document.getElementById('tcheck'), tsave = document.getElementById('tsave');
+var trestore = document.getElementById('trestore'), tcfg = document.getElementById('tcfg');
+var tcfgtxt = document.getElementById('tcfgtxt'), tmsgEl = document.getElementById('tmsg');
+var CBUSY = ['ENABLING', 'CAL_OUT', 'CAL_MEASURE', 'MOVING', 'STOPPING', 'HALTING'];
+function tKey(name) {
+  if (!tinfo) return -1;
+  for (var i = 0; i < tinfo.keys.length; i++) if (tinfo.keys[i].k === name) return i;
+  return -1;
+}
+function feasMode(s) { var i = tKey('feas'); return (i >= 0 && s.tv) ? s.tv[i] : 0; }
+function tFmt(i, stored) {
+  var d = tinfo.keys[i], v = stored / d.s;
+  return d.s === 1 ? String(v) : v.toFixed(d.s === 100 ? 2 : 1);
+}
+function tSend(i, stored) {
+  var d = tinfo.keys[i];
+  fetch('/tune?key=' + d.k + '&value=' + (stored / d.s)).then(function (r) {
+    if (r.ok) return r.json().then(function (s) { tDrag[i] = false; render(s, false); });
+    return r.text().then(function (t) { tDrag[i] = false; tmsgEl.textContent = t; poll(); });
+  }, function () { tDrag[i] = false; });
+}
+function buildTune() {
+  fetch('/tune/info').then(function (r) { return r.json(); }).then(function (inf) {
+    tinfo = inf;
+    inf.keys.forEach(function (d, i) {
+      var box = document.createElement('div');
+      box.className = 'sliderbox';
+      var lab = document.createElement('div');
+      var val = document.createElement('span');
+      val.className = 'tval';
+      val.textContent = '-';
+      var def = document.createElement('span');
+      def.className = 'tdef';
+      lab.appendChild(document.createTextNode(d.l + ': '));
+      lab.appendChild(val);
+      if (d.k === 'feas') {
+        def.textContent = ' (sketch 14 default: ' + inf.feas[d.d] + ')';
+        lab.appendChild(def);
+        box.appendChild(lab);
+        var row = document.createElement('div');
+        row.className = 'tfeas';
+        inf.feas.forEach(function (n, m) {
+          var b = document.createElement('button');
+          b.textContent = n;
+          b.onclick = function () { tSend(i, m); };
+          row.appendChild(b);
+          tFeasBtns.push(b);
+        });
+        box.appendChild(row);
+        tRows.push({ val: val, inp: null });
+      } else {
+        lab.appendChild(document.createTextNode(' ' + d.u + ' '));
+        def.textContent = '(sketch 14 default ' + tFmt(i, d.d) + ')';
+        lab.appendChild(def);
+        var inp = document.createElement('input');
+        inp.type = 'range'; inp.min = d.min; inp.max = d.max; inp.step = d.st; inp.value = d.d;
+        inp.addEventListener('pointerdown', function () { tDrag[i] = true; });
+        inp.addEventListener('input', function () { tDrag[i] = true; val.textContent = tFmt(i, Number(inp.value)); });
+        inp.addEventListener('change', function () { tSend(i, Number(inp.value)); });
+        var rng = document.createElement('small');
+        rng.textContent = 'Range ' + tFmt(i, d.min) + ' to ' + tFmt(i, d.max) + ' ' + d.u + ' (first guesses).';
+        box.appendChild(lab);
+        box.appendChild(inp);
+        box.appendChild(rng);
+        tRows.push({ val: val, inp: inp });
+      }
+      document.getElementById('tg' + d.g).appendChild(box);
+    });
+    poll();
+  }).catch(function () { setTimeout(buildTune, 3000); });
+}
+function cBusy(s) { return s.car && CBUSY.indexOf(s.cstate) >= 0; }
+function mmps(x) { return x.toFixed(1) + ' mm/s'; }
+function statText(k, pk, cmd, acc, acce, err) {
+  var t = k + ': peak speed ' + mmps(pk) + ' (sampled), peak speed command ' + mmps(cmd) + ', acceleration setting ' +
+    acc.toFixed(0) + ' mm/s², peak acceleration about ' + acce.toFixed(0) + ' mm/s² (estimated from the sampled speed)';
+  if (err >= 0) t += ', largest tracking error ' + err.toFixed(2) + ' mm';
+  return t + '.';
+}
+function curText(set, w, r, ack, axis) {
+  var t = axis + ' current: set ' + set + ' mA';
+  if (w !== set) t += ', PENDING (written when both motors are at rest; now ' + (w < 0 ? 'not written' : w + ' mA') + ')';
+  else t += ', driver reports ' + r + ' mA' + (ack ? '' : ' (write NOT acknowledged: check the UART)');
+  return t + '.';
+}
+function drvLine(name, h, ok, age, otpw, ot, thr, cs, txt) {
+  var d = document.createElement('div');
+  if (!h) { d.textContent = name + ': not read yet (read only while both motors are at rest, at most once a second).'; return d; }
+  var warn = otpw || ot || thr > 0;
+  var b = document.createElement('span');
+  b.textContent = !ok ? 'UART read failed' : (ot ? 'OVERTEMPERATURE' : otpw ? 'pre-warning (otpw)' : thr ? 'above ' + thr + ' C' : 'cool (no temperature flag)');
+  if (!ok || warn) b.className = 'tbad';
+  d.appendChild(document.createTextNode(name + ' (' + age + ' s ago): '));
+  d.appendChild(b);
+  d.appendChild(document.createTextNode(ok ? '. cs_actual ' + cs + '. ' + txt : ''));
+  return d;
+}
+function renderTune(s) {
+  if (!tinfo || !s.tv) return;
+  var busy = arcRunning(s) || cBusy(s) || (s.prof && s.pphase !== 'idle') || s.tota === 1;
+  for (var i = 0; i < tRows.length; i++) {
+    var r = tRows[i];
+    if (r.inp) {
+      r.inp.disabled = busy;
+      if (!tDrag[i]) { r.inp.value = s.tv[i]; r.val.textContent = tFmt(i, s.tv[i]); }
+    } else {
+      r.val.textContent = tinfo.feas[s.tv[i]];
+    }
+  }
+  var fm = feasMode(s);
+  for (var j = 0; j < tFeasBtns.length; j++) { tFeasBtns[j].className = j === fm ? 'on' : ''; tFeasBtns[j].disabled = busy; }
+  tmsgEl.textContent = s.tmsg;
+  var spm = s.cspm || 1;
+  var c = 'Max speed ' + s.tv[tKey('cspeedmax')] + ' mm/s = ' + s.tcmaxhz + ' steps/s (FastAccelStepper allows ' + s.tclib +
+    '); the manual speed slider stops there. Seeks (calibration, Check carriage steps) stay at their fixed slow speed.<br>' +
+    curText(s.tv[tKey('ccurrent')], s.tccw, s.tccr, s.tcca, 'Carriage') + '<br>';
+  if (s.trn) c += 'This move: ' + statText(s.trk, s.trpk, s.trcmd, s.tracc, s.tracce, s.trerr) + '<br>';
+  if (s.tsh) c += 'Last move: ' + statText(s.tsk, s.tspk, s.tscmd, s.tsacc, s.tsacce, s.tserr);
+  else c += 'Last move: none yet.';
+  document.getElementById('tcinfo').innerHTML = c;
+  var ckOk = s.car && s.ccal && (s.cstate === 'PARKED' || s.cstate === 'HOLDING') && !(s.arc && (ARC_BUSY.indexOf(s.state) >= 0 || ARC_OFF.indexOf(s.state) >= 0)) &&
+    !(s.prof && s.pphase !== 'idle') && !s.tota;
+  tcheck.disabled = !ckOk;
+  tcheck.style.display = s.car ? '' : 'none';
+  var ck = document.getElementById('tckres');
+  ck.textContent = '';
+  if (s.tck === 'none') ck.textContent = 'Slow move to the IN sensor; reports how far the sensor was from where the firmware thought (position 0). More than ' + s.tckw + ' mm means steps were lost. Ends parked at the IN end.';
+  else if (s.tck === 'running') ck.textContent = 'Checking: moving slowly to the IN sensor...';
+  else if (s.tck === 'done') {
+    var e = document.createElement('span');
+    e.textContent = 'Difference ' + s.tckd.toFixed(2) + ' mm (' + s.tckds + ' steps): ' + (s.tckl ? 'STEPS LOST (more than ' + s.tckw + ' mm), or the IN sensor moved.' : 'no steps lost (within ' + s.tckw + ' mm).');
+    if (s.tckl) e.className = 'tbad';
+    ck.appendChild(e);
+    ck.appendChild(document.createTextNode(' Sensor first seen at ' + s.tckt.toFixed(2) + ' mm.'));
+  } else if (s.tck === 'cancelled') ck.textContent = 'Last check cancelled (STOP).';
+  else ck.textContent = 'Last check FAILED: see the carriage message.';
+  var p = 'The follower always keeps to the max speed and follower acceleration above and to Inner..Outer; a profile that needs more only makes the arm lag. ';
+  p += s.plasterr < 0 ? 'No profile run yet.' : 'Last run: largest tracking error ' + s.plasterr.toFixed(2) + ' mm.';
+  document.getElementById('tpinfo').textContent = s.prof ? p : 'The radius profile is not compiled (it needs both axes).';
+  var sw = s.tv[tKey('sweep')] / 1000;
+  document.getElementById('tainfo').innerHTML = 'Speed slider top end: ' + s.tamax + ' steps/s (180 deg in ' + sw.toFixed(1) +
+    ' s at the shortest ramp, at the ESTIMATED steps/degree; FastAccelStepper allows ' + s.talib + ').<br>' +
+    curText(s.tv[tKey('acurrent')], s.tacw, s.tacr, s.taca, 'Arc') + ' The arc driver has no heatsink.';
+  var dd = document.getElementById('tdinfo');
+  dd.textContent = '';
+  if (s.arc) dd.appendChild(drvLine('Arc driver', s.tdah, s.tdaok, s.tdaage, s.tdaotpw, s.tdaot, s.tdat, s.tdacs, s.tdatxt));
+  if (s.car) dd.appendChild(drvLine('Carriage driver', s.tdch, s.tdcok, s.tdcage, s.tdcotpw, s.tdcot, s.tdct, s.tdccs, s.tdctxt));
+  tsave.disabled = !s.trest;
+  tsave.textContent = s.tunsaved ? 'Save settings (unsaved changes)' : 'Save settings';
+  trestore.disabled = !s.trest;
+  if (!s.trest && s.trestwhy) tsave.title = trestore.title = 'Only with both motors at rest: ' + s.trestwhy;
+}
+function tFlash(url) {
+  fetch(url).then(function (r) {
+    if (r.ok) return r.json().then(function (s) { render(s, false); });
+    return r.text().then(function (t) { tmsgEl.textContent = t; });
+  }, function () {});
+}
+tsave.onclick = function () { tFlash('/tune/save'); };
+trestore.onclick = function () {
+  if (confirm('Restore defaults: every tuning setting goes back to the sketch 14 value and the saved settings are cleared. Continue?')) tFlash('/tune/restore');
+};
+tcheck.onclick = function () {
+  if (confirm('Check carriage steps: the camera moves slowly to the IN end of its travel, then parks there. Continue?')) ccmd('/c/check');
+};
+tcfg.onclick = function () {
+  fetch('/tune/config').then(function (r) { return r.text(); }).then(function (t) {
+    tcfgtxt.style.display = 'block'; tcfgtxt.value = t; tcfgtxt.focus(); tcfgtxt.select();
+  });
+};
+buildTune();
 function loadVersions() {
   fetch('/version').then(function (r) { return r.text(); })
     .then(function (t) { document.getElementById('ver').textContent = t; })
@@ -2884,7 +3733,8 @@ static void sendStatus() {
     nn += snprintf(shakeNames + nn, sizeof(shakeNames) - nn, "%s\"%s\"", i ? "," : "", SHAKE_PRESET_NAMES[i]);
     np += snprintf(shakePcts + np, sizeof(shakePcts) - np, "%s%.1f", i ? "," : "", (double)(SHAKE_PRESET_DEPTH[i] * 100.0f));
   }
-  char buf[4000];   // sketch 14: was 3200 (the radius profile fields were added)
+  // Sketch 15: static (only the web task calls this) and larger: the tuning fields were added (was 4000 on the stack).
+  static char buf[7000];
   int len = snprintf(buf, sizeof(buf),
            "{\"state\":\"%s\",\"purpose\":\"%s\",\"cal\":%d,\"pos\":%ld,\"travel\":%ld,\"span\":%ld,"
            "\"speed\":%lu,\"min\":%lu,\"max\":%lu,\"spd\":%.2f,\"sweep\":%.0f,"
@@ -2894,8 +3744,8 @@ static void sendStatus() {
            "\"count\":%ld,\"up\":%lu,\"fault\":\"%s\",\"notice\":\"%s\",\"arc\":%d,\"car\":%d",
            STATE_NAMES[state], PURPOSE_NAMES[purpose], cal ? 1 : 0,
            (long)(pos - homePos()), (long)travelSteps, cal ? (long)(farPos() - homePos()) : 0L,
-           (unsigned long)legSpeedHz.load(), (unsigned long)LEG_SPEED_MIN_HZ,
-           (unsigned long)LEG_SPEED_MAX_HZ, (double)STEPS_PER_DEGREE,
+           (unsigned long)arcSpeedForMove(), (unsigned long)LEG_SPEED_MIN_HZ,   // sketch 15: live top end (was LEG_SPEED_MAX_HZ)
+           (unsigned long)arcMaxHzLive(), (double)STEPS_PER_DEGREE,
            (double)SWEEP_DEG, (double)(rmp / 1000.0), (unsigned long)rmp,
            (unsigned long)RAMP_TIME_MIN_MS, (unsigned long)RAMP_TIME_MAX_MS, (unsigned long)RAMP_STEP_MS,
            (unsigned long)shakeLevelNow(), shakeNames, shakePcts,
@@ -2918,6 +3768,10 @@ static void sendStatus() {
 #endif
     if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
   }
+  if (len > 0 && (size_t)len < sizeof(buf)) {   // sketch 15: tuning settings and readouts
+    int more = tuneJson(buf + len, sizeof(buf) - len);
+    if (more < 0 || (size_t)more >= sizeof(buf) - len) len = -1; else len += more;
+  }
   if (len > 0 && (size_t)len < sizeof(buf) - 1) {
     buf[len++] = '}';
     buf[len] = '\0';
@@ -2938,9 +3792,9 @@ static void handleRoot()  { server.send_P(200, "text/html", PAGE); }
 // The ESP32 core and TMCStepper versions come from the libraries' own macros.
 // ElegantOTA and FastAccelStepper define no version macro: these two strings are
 // typed by hand, so update them when the installed library changes.
-constexpr char SKETCH_NUMBER[]          = "14";
+constexpr char SKETCH_NUMBER[]          = "15";
 constexpr char ELEGANTOTA_VERSION_STR[] = "4.0.0";
-constexpr char FASTACCEL_VERSION_STR[]  = "2.0.1";
+constexpr char FASTACCEL_VERSION_STR[]  = "2.0.2";   // sketch 15: library.properties of the installed copy says 2.0.2 (2026-12-20)
 
 static void handleVersion() {
   char buf[512];
@@ -2971,8 +3825,9 @@ static void handleSpeed() {
     return;
   }
   long hz = server.arg("hz").toInt();
+  long mx = (long)arcMaxHzLive();   // sketch 15: the live top end (was LEG_SPEED_MAX_HZ)
   if (hz < (long)LEG_SPEED_MIN_HZ) hz = LEG_SPEED_MIN_HZ;
-  if (hz > (long)LEG_SPEED_MAX_HZ) hz = LEG_SPEED_MAX_HZ;
+  if (hz > mx) hz = mx;
   legSpeedHz.store((uint32_t)hz);
   sendStatus();
 }
@@ -3021,7 +3876,7 @@ static void handleCarriageSpeed() {   // /c/speed?mmps=  whole mm/s; applies to 
     return;
   }
   long v;
-  if (!carriage::parseIntInRange(server.arg("mmps").c_str(), (long)CARRIAGE_SPEED_MIN, (long)CARRIAGE_SPEED_MAX, v)) {
+  if (!carriage::parseIntInRange(server.arg("mmps").c_str(), (long)CARRIAGE_SPEED_MIN, (long)tv(tune::CAR_SPEED_MAX), v)) {   // sketch 15: live max
     server.send(400, "text/plain", "bad mmps: a whole number within the slider range");
     return;
   }
@@ -3032,6 +3887,81 @@ static void handleCarriageIn()  { if (!refuseCarriageMoveWhileOff()) { cMoveReq.
 static void handleCarriageMid() { if (!refuseCarriageMoveWhileOff()) { cMoveReq.store(C_REQ_MID); sendStatus(); } }
 static void handleCarriageOut() { if (!refuseCarriageMoveWhileOff()) { cMoveReq.store(C_REQ_OUT); sendStatus(); } }
 static void handleCarriageCalibrate() { cCalibrateRequested.store(true); sendStatus(); }   // /c/calibrate
+static void handleCarriageCheck() { if (!refuseCarriageMoveWhileOff()) { cCheckRequested.store(true); sendStatus(); } }   // /c/check (sketch 15)
+
+// ---- Sketch 15: tuning web handlers ----
+static const char TUNE_OTA_REFUSED[] = "Settings changes are refused while an OTA update is in progress.";
+
+// /tune?key=K&value=V  (V in display units: mm/s, mm/s2, mA, s, per s, 0/1/2, fraction). 400 if the key is unknown,
+// or V is missing, not a number or out of range; 409 during OTA. A valid V is snapped to the slider step.
+static void handleTune() {
+  server.sendHeader("Cache-Control", "no-store");
+  if (otaActive.load()) {
+    server.send(409, "text/plain", TUNE_OTA_REFUSED);
+    return;
+  }
+  if (!server.hasArg("key") || !server.hasArg("value")) {
+    server.send(400, "text/plain", "missing key or value");
+    return;
+  }
+  int k = tune::keyIndex(server.arg("key").c_str());
+  if (k < 0) {
+    server.send(400, "text/plain", "unknown key");
+    return;
+  }
+  const tune::Def &d = tune::DEFS[k];
+  int32_t v = 0;
+  tune::Parse r = tune::parseValue(k, server.arg("value").c_str(), v);
+  if (r != tune::Parse::Ok) {
+    char msg[200];
+    if (r == tune::Parse::NotNumber) snprintf(msg, sizeof msg, "bad value for %s: not a number", d.key);
+    else if (r == tune::Parse::NotWhole) snprintf(msg, sizeof msg, "bad value for %s: a whole number (0 Refuse, 1 Warn, 2 Off)", d.key);
+    else snprintf(msg, sizeof msg, "bad value for %s: out of range (%g to %g %s)", d.key, (double)tune::toValue(k, d.min),
+                  (double)tune::toValue(k, d.max), d.unit);
+    server.send(400, "text/plain", msg);
+    return;
+  }
+  tuneVal[k].store(v);
+  if (k == tune::CAR_SPEED_MAX && cSpeedMmps.load() > (uint32_t)v) cSpeedMmps.store((uint32_t)v);   // read only when a move starts
+  const char *when = (k == tune::CAR_CURRENT || k == tune::ARC_CURRENT) ? "written to the driver when both motors are at rest"
+                   : (k == tune::TRACK_GAIN || k == tune::FOLLOW_ACCEL || k == tune::FEAS_MODE || k == tune::MARGIN) ? "applies at the next START with a radius profile"
+                   : "applies at the start of the next move";
+  if (k == tune::FEAS_MODE) tuneSetMsg(false, "%s: %s (%s).", d.label, tune::FEAS_NAMES[v], when);
+  else tuneSetMsg(false, "%s: %g %s (%s).", d.label, (double)tune::toValue(k, v), d.unit, when);
+  sendStatus();
+}
+static void handleTuneInfo() {   // /tune/info: the table (fetched once by the page)
+  static char buf[1400];
+  int len = tune::infoJson(buf, sizeof(buf));
+  server.sendHeader("Cache-Control", "no-store");
+  if (len < 0) { server.send(500, "text/plain", "tune info too long"); return; }
+  server.send(200, "application/json", buf);
+}
+static void handleTuneConfig() {   // /tune/config: "Settings for config.h"
+  static char buf[1400];
+  tune::Settings s;
+  for (int k = 0; k < tune::KEY_COUNT; k++) s.v[k] = tuneVal[k].load();
+  int len = tune::configText(s, buf, sizeof(buf));
+  server.sendHeader("Cache-Control", "no-store");
+  if (len < 0) { server.send(500, "text/plain", "config text too long"); return; }
+  server.send(200, "text/plain", buf);
+}
+// Save / Restore: refused at once (409, with the reason) unless both motors are at rest; loop() checks again
+// before it writes (it is the only code that starts moves, so the write cannot overlap one).
+static bool tuneRefuseFlashNow(const char *what) {
+  server.sendHeader("Cache-Control", "no-store");
+  if (otaActive.load()) {
+    server.send(409, "text/plain", TUNE_OTA_REFUSED);
+    return true;
+  }
+  tune::Rest r = tuneRest();
+  if (r == tune::Rest::Ok) return false;
+  tuneSetMsg(false, "%s refused: %s. Wait until both motors are at rest.", what, tune::restText(r));
+  server.send(409, "text/plain", (const char *)tuneMsg);
+  return true;
+}
+static void handleTuneSave()    { if (!tuneRefuseFlashNow("Save")) { tuneSaveRequested.store(true); sendStatus(); } }
+static void handleTuneRestore() { if (!tuneRefuseFlashNow("Restore defaults")) { tuneRestoreRequested.store(true); sendStatus(); } }
 
 static void handleShake() {
   if (!server.hasArg("level")) {
@@ -3260,6 +4190,7 @@ static void printStatus() {
   printProfileStatus();
 #endif
   printDiagStatus();
+  printTuning(false);   // sketch 15: tuning readouts
 }
 
 // ---- Serial ----
@@ -3282,6 +4213,8 @@ static void handleChar(char c) {
     case 'p': profileSerialMode(false); break;   // radius profile: next mode (applies at the next START)
     case 'q': profileSerialMode(true); break;    // radius profile: Off
 #endif
+    case 'k': if (ENABLE_CARRIAGE_AXIS) cCheckRequested.store(true); break;   // sketch 15: Check carriage steps
+    case 't': printTuning(true); break;                                       // sketch 15: settings + config.h lines
     case '?': printStatus(); break;
     case '\r':
     case '\n':
@@ -3330,7 +4263,8 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   Serial.println();
-  Serial.println("=== 14 boom radius profile (arc axis + carriage axis, radius profile, web boom, ramp slider, handheld feel presets) ===");
+  Serial.println("=== 15 boom tuning (sketch 14 + live tuning settings: arc axis + carriage axis, radius profile, web boom) ===");
+  tuneLoadAtBoot();   // sketch 15: before the drivers are configured (they use the live currents)
 
   bool driverOk = true;
   if (ENABLE_ARC_AXIS) driverOk = configureDriver();
@@ -3351,15 +4285,15 @@ void setup() {
     stepper->disableOutputs();
     stepper->setCurrentPosition(0);
 
-    Serial.printf("Motor %u mA, %u microsteps, %ld steps/rev, ~%.1f steps/degree (ESTIMATE, display only)\n",
-                  MOTOR_RMS_CURRENT_MA, MICROSTEPS, (long)STEPS_PER_REV, STEPS_PER_DEGREE);
+    Serial.printf("Motor %ld mA (live setting), %u microsteps, %ld steps/rev, ~%.1f steps/degree (ESTIMATE, display only)\n",
+                  (long)tv(tune::ARC_CURRENT), MICROSTEPS, (long)STEPS_PER_REV, STEPS_PER_DEGREE);
     Serial.printf("Clockwise = DIR %s (CW_IS_DIR_HIGH). Home end: %s (%s sensor, GPIO %d), far end: %s (GPIO %d)\n",
                   CW_IS_DIR_HIGH ? "HIGH" : "LOW", HOME_AT_CW_END ? "CW" : "CCW",
                   homeLimit.name, homeLimit.pin, farLimit.name, farLimit.pin);
     Serial.printf("Seek %lu Hz, run speed %lu Hz (slider %lu to %lu Hz = %.1f s to %.1f s for %.0f deg), ramp %.2f s (slider %.2f to %.2f s)\n",
                   (unsigned long)SEEK_SPEED_HZ, (unsigned long)LEG_SPEED_DEFAULT_HZ,
-                  (unsigned long)LEG_SPEED_MIN_HZ, (unsigned long)LEG_SPEED_MAX_HZ,
-                  SWEEP_TIME_SLOWEST_S, SWEEP_TIME_FASTEST_S, SWEEP_DEG,
+                  (unsigned long)LEG_SPEED_MIN_HZ, (unsigned long)arcMaxHzLive(),
+                  SWEEP_TIME_SLOWEST_S, tune::toValue(tune::SWEEP_FASTEST, tv(tune::SWEEP_FASTEST)), SWEEP_DEG,
                   RAMP_TIME_DEFAULT_S, RAMP_TIME_MIN_S, RAMP_TIME_MAX_S);
     Serial.printf("Handheld feel: default %s, update every %lu ms, presets (peak +/- %% of the base speed):",
                   SHAKE_PRESET_NAMES[SHAKE_PRESET_DEFAULT], (unsigned long)SHAKE_UPDATE_MS);
@@ -3396,10 +4330,11 @@ void setup() {
 #if PROFILE_ENABLED
   Serial.println();
   Serial.printf("Radius profile: Off after boot (not saved). Active from %.0f %% to %.0f %% of a RUN move, update every %lu ms, "
-                "limits %.0f %% of %lu mm/s and of %.0f mm/s2 (follow acceleration), min span %.0f mm. All first guesses.\n",
+                "limits %.0f %% of %ld mm/s and of %ld mm/s2 (follow acceleration), feasibility check %s, min span %.0f mm "
+                "(live settings, see 't').\n",
                 PROFILE_START_FRAC * 100.0, PROFILE_END_FRAC * 100.0, (unsigned long)PROFILE_UPDATE_MS,
-                PROFILE_SPEED_MARGIN * 100.0, (unsigned long)CARRIAGE_SPEED_MAX, (double)CARRIAGE_FOLLOW_ACCEL_MAX,
-                (double)PROFILE_MIN_SPAN_MM);
+                (double)tv(tune::MARGIN), (long)tv(tune::CAR_SPEED_MAX), (long)tv(tune::FOLLOW_ACCEL),
+                tune::FEAS_NAMES[tv(tune::FEAS_MODE)], (double)PROFILE_MIN_SPAN_MM);
 #else
   Serial.println("Radius profile: not compiled (it needs both ENABLE_ARC_AXIS and ENABLE_CARRIAGE_AXIS).");
 #endif
@@ -3435,7 +4370,14 @@ void setup() {
     server.on("/c/mid", handleCarriageMid);
     server.on("/c/out", handleCarriageOut);
     server.on("/c/calibrate", handleCarriageCalibrate);
+    server.on("/c/check", handleCarriageCheck);   // sketch 15
   }
+  // Sketch 15: tuning
+  server.on("/tune", handleTune);
+  server.on("/tune/info", handleTuneInfo);
+  server.on("/tune/config", handleTuneConfig);
+  server.on("/tune/save", handleTuneSave);
+  server.on("/tune/restore", handleTuneRestore);
 #if PROFILE_ENABLED
   server.on("/profile", handleProfile);
 #endif
@@ -3543,4 +4485,5 @@ void loop() {
 #if PROFILE_ENABLED
   profileLoop();   // sketch 14: does nothing unless a radius profile run is under way
 #endif
+  tuneLoop();      // sketch 15: save / restore, pending currents, driver flags (only with both motors at rest)
 }
