@@ -219,7 +219,7 @@ Examples from `tools/profile_sim` (15,600 steps of travel, about 110 degrees at 
 | 4571 Hz (slowest, 6 s for 180 degrees) | 80.1 mm | 203.3 mm |
 | 12189 Hz (fastest, 2.5 s for 180 degrees) | 17.6 mm | 52.6 mm |
 
-(With the 10 % to 90 % window and the old 64 mm/s and 160 mm/s^2 these were 55.6 / 111.2 mm and 6.0 / 18.7 mm.) The largest one-way span at the slow speed is above most working ranges, so there the carriage's travel is the limit. At fast boom speeds only a small profile is possible: the acceleration term limits it. With Shaky (60 %) the slow case is limited further, because v_peak is 1.6 x the base and the boom-acceleration term applies.
+(With the 10 % to 90 % window and the old 64 mm/s and 160 mm/s^2 these were 55.6 / 111.2 mm and 6.0 / 18.7 mm.) With the old travel (up to 250 mm) the largest one-way span at the slow speed was close to the working range. With the travel now about 400 mm (user, 2026-12-27; working range about 390 mm) it is only about half of it, so a full-range profile exceeds the default limits even at the slowest boom speed (sketch 15 on Warn runs it and the arm lags). At fast boom speeds only a small profile is possible: the acceleration term limits it. With Shaky (60 %) the slow case is limited further, because v_peak is 1.6 x the base and the boom-acceleration term applies.
 
 ### Following
 
@@ -248,6 +248,8 @@ Sketch 15 is sketch 14 with nine performance limits made live settings (page sec
 | Profile tracking gain (`gain`) | 0.5 to 10 per s, step 0.1 | 3 per s (`PROFILE_TRACK_GAIN_PER_S`) | when the follow starts | Too high may hunt or oscillate around the curve on the real stepper (the simplified model does not show it) |
 | Profile feasibility check (`feas`) | Refuse / Warn / Off | Warn (new `PROFILE_FEASIBILITY_MODE` = 1) | at the next profile START | Refuse = sketch 14. Warn = START goes on and the need, the limits and "the arm may lag the curve" are shown. Off = no check |
 | Profile margin (`margin`) | 0.5 to 1.0, step 0.01 | 0.8 (`PROFILE_SPEED_MARGIN`) | at the next profile START | The headroom left for the position correction |
+
+**Carriage travel (2026-12-27).** The travel between the IN and OUT sensors is now about 400 mm (user). In sketch 15 `CARRIAGE_MAX_TRAVEL_MM` is 420 (was 270) and `CARRIAGE_MAX_SEEK_MM` 450 (was 300). Seeks have no time limit, only this distance: 450 mm at 20 mm/s (`CARRIAGE_SEEK_SPEED_MMPS`) takes about 23 s, so Calibrate radius can take about 45 s in all (400 mm each way). The working range, sliders and profile limits follow the measured travel. Sketches 13 and 14 still use 270 and 300 mm and will fault on calibration with the longer travel.
 
 **Camera sway.** The camera on the drop arm tilts by roughly atan(acceleration / g) while the carriage accelerates: about 3 degrees at 500 mm/s^2, 9 degrees at 1500 mm/s^2, 17 degrees at 3000 mm/s^2 and 27 degrees at 5000 mm/s^2, and it swings back when the acceleration stops. This, not the motor, is likely to set the acceleration limits for footage. Check on camera.
 
