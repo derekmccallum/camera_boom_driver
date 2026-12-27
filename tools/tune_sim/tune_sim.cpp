@@ -183,7 +183,7 @@ int main(int argc, char **argv) {
     CHECK(speedMmpsClampTo(30, 1) == CARRIAGE_SPEED_MIN);
     // The old ramp-time formula and the new acceleration formula agree when accel = hz / ramp.
     for (uint32_t hz : { 1067u, 1600u, 10667u })
-      for (float st : { 10.f, 500.f, 5000.f, 13000.f })
+      for (float st : { 10.f, 500.f, 5000.f, 13000.f, CARRIAGE_MAX_SEEK_MM * CARRIAGE_STEPS_PER_MM })
         CHECK(near(moveSecondsAccel(st, hz, (uint32_t)(hz / CARRIAGE_RAMP_TIME_S)), moveSeconds(st, hz), 2e-3));
     float edge = 10667.0f * 10667.0f / 21333.0f;
     CHECK(near(moveSecondsAccel(edge, 10667, 21333), moveSecondsAccel(edge - 0.01f, 10667, 21333), 0.01));
@@ -214,8 +214,8 @@ int main(int argc, char **argv) {
       for (int32_t acc : { DEFS[FOLLOW_ACCEL].min, 400, DEFS[FOLLOW_ACCEL].max })
         for (int32_t g : { DEFS[TRACK_GAIN].min, 30, DEFS[TRACK_GAIN].max })
           for (int i = 0; i < 400; i++) {
-            float lo = 5 + (float)rnd() * 100, hi = lo + 5 + (float)rnd() * 140;
-            float rDes = lo + (float)rnd() * (hi - lo), pos = (float)rnd() * 260;
+            float lo = 5 + (float)rnd() * 100, hi = lo + 5 + (float)rnd() * (CARRIAGE_MAX_TRAVEL_MM - 115);   // up to 5 mm inside the longest travel
+            float rDes = lo + (float)rnd() * (hi - lo), pos = (float)rnd() * CARRIAGE_MAX_TRAVEL_MM;
             float vff = (float)(rnd() * 2 - 1) * 3000.0f;
             profile::FollowCmd c = profile::followCommand(rDes, vff, pos, lo, hi, toValue(TRACK_GAIN, g), PROFILE_FOLLOW_MIN_MMPS,
                                                           (float)vmax, (float)acc, PROFILE_LEAD_BRAKING_FACTOR);
@@ -228,7 +228,7 @@ int main(int argc, char **argv) {
     // stop inside the band, at any live acceleration.
     for (int32_t acc : { DEFS[FOLLOW_ACCEL].min, 400, DEFS[FOLLOW_ACCEL].max })
       for (int i = 0; i < 3000; i++) {
-        float lo = 5 + (float)rnd() * 100, hi = lo + 5 + (float)rnd() * 140;
+        float lo = 5 + (float)rnd() * 100, hi = lo + 5 + (float)rnd() * (CARRIAGE_MAX_TRAVEL_MM - 115);   // up to 5 mm inside the longest travel
         float rDes = lo + (float)rnd() * (hi - lo), pos = lo + (float)rnd() * (hi - lo);
         float vff = (float)(rnd() * 2 - 1) * 3000.0f, vNow = (float)(rnd() * 2 - 1) * 400.0f;
         profile::FollowCmd c = profile::followCommand(rDes, vff, pos, lo, hi, 10.0f, PROFILE_FOLLOW_MIN_MMPS, 400.0f, (float)acc,

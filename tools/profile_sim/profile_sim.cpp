@@ -344,37 +344,39 @@ int main() {
 
   // ---- Clamping ----
   {
-    Pair p = clampPair(300, 50, 5, 245, 5);
-    CHECK(p.ok && p.outer == 245 && p.inner == 50);
-    p = clampPair(100, 0, 5, 245, 5);
+    // The top of the working range at the longest travel config.h allows (265 mm in sketch 14, 415 mm in sketch 15).
+    const float HI = CARRIAGE_MAX_TRAVEL_MM - CARRIAGE_END_MARGIN_MM;
+    Pair p = clampPair(HI + 55, 50, 5, HI, 5);
+    CHECK(p.ok && p.outer == HI && p.inner == 50);
+    p = clampPair(100, 0, 5, HI, 5);
     CHECK(p.inner == 5 && p.outer == 100);
-    p = clampPair(100, 98, 5, 245, 5);
+    p = clampPair(100, 98, 5, HI, 5);
     CHECK(p.outer == 100 && p.inner == 95);
-    p = clampPair(6, 3, 5, 245, 5);
+    p = clampPair(6, 3, 5, HI, 5);
     CHECK(p.outer == 10 && p.inner == 5);
     p = clampPair(100, 50, 5, 8, 5);
     CHECK(!p.ok);
-    p = setOuter(60, 58, 5, 245, 5);   // pushes Inner down
+    p = setOuter(60, 58, 5, HI, 5);   // pushes Inner down
     CHECK(p.ok && p.outer == 60 && p.inner == 55);
-    p = setOuter(7, 6, 5, 245, 5);     // Outer cannot go below lo + span
+    p = setOuter(7, 6, 5, HI, 5);     // Outer cannot go below lo + span
     CHECK(p.outer == 10 && p.inner == 5);
-    p = setOuter(1000, 50, 5, 245, 5);
-    CHECK(p.outer == 245 && p.inner == 50);
-    p = setInner(98, 100, 5, 245, 5);  // pushes Outer up
+    p = setOuter(1000, 50, 5, HI, 5);
+    CHECK(p.outer == HI && p.inner == 50);
+    p = setInner(98, 100, 5, HI, 5);  // pushes Outer up
     CHECK(p.inner == 98 && p.outer == 103);
-    p = setInner(243, 100, 5, 245, 5); // Inner cannot go above hi - span
-    CHECK(p.inner == 240 && p.outer == 245);
-    p = setInner(-4, 100, 5, 245, 5);
+    p = setInner(HI - 2, 100, 5, HI, 5); // Inner cannot go above hi - span
+    CHECK(p.inner == HI - 5 && p.outer == HI);
+    p = setInner(-4, 100, 5, HI, 5);
     CHECK(p.inner == 5 && p.outer == 100);
     // Every result keeps the rules.
-    for (float a = -20; a < 280; a += 3.7f)
-      for (float b = -20; b < 280; b += 4.3f) {
-        Pair q = clampPair(a, b, 5, 245, 5);
-        CHECK(q.inner >= 5 && q.outer <= 245 && q.outer - q.inner >= 5 - 1e-4f);
-        Pair s = setOuter(a, b, 5, 245, 5);
-        CHECK(s.inner >= 5 && s.outer <= 245 && s.outer - s.inner >= 5 - 1e-4f);
-        Pair t = setInner(a, b, 5, 245, 5);
-        CHECK(t.inner >= 5 && t.outer <= 245 && t.outer - t.inner >= 5 - 1e-4f);
+    for (float a = -20; a < HI + 35; a += 3.7f)
+      for (float b = -20; b < HI + 35; b += 4.3f) {
+        Pair q = clampPair(a, b, 5, HI, 5);
+        CHECK(q.inner >= 5 && q.outer <= HI && q.outer - q.inner >= 5 - 1e-4f);
+        Pair s = setOuter(a, b, 5, HI, 5);
+        CHECK(s.inner >= 5 && s.outer <= HI && s.outer - s.inner >= 5 - 1e-4f);
+        Pair t = setInner(a, b, 5, HI, 5);
+        CHECK(t.inner >= 5 && t.outer <= HI && t.outer - t.inner >= 5 - 1e-4f);
       }
   }
 
@@ -471,20 +473,21 @@ int main() {
     const double topHz = (double)legSpeedMaxHz(DEFS[SWEEP_FASTEST].min);   // the fastest boom the TUNE range allows
     for (const Lim &L : lims)
       for (Mode m : { DIP, OUT_IN, IN_OUT })
-        for (double base : { (double)LEG_SPEED_MIN_HZ, topHz }) {
+        for (double base : { (double)LEG_SPEED_MIN_HZ, topHz })
+        for (float outer : { 200.0f, CARRIAGE_MAX_TRAVEL_MM - CARRIAGE_END_MARGIN_MM }) {   // and the whole longest working range
           float vLim = (float)L.v, aLim = (float)L.a, g = toValue(TRACK_GAIN, L.g);
           Boom b{ 15600, base, base / RAMP_TIME_MIN_S, SHAKE_DEPTH_LIMIT, 1.0 };
           b.wave = 1;
           b.cap = topHz;
-          float outer = 200, inner = 20;   // a 180 mm span: far beyond the minima
+          float inner = outer == 200.0f ? 20.0f : CARRIAGE_END_MARGIN_MM;   // 180 mm, or 410 mm in sketch 15: far beyond the minima
           Feasibility f = feasibility(m, outer - inner, 15600, (float)base, (float)(base / RAMP_TIME_MIN_S), SHAKE_DEPTH_LIMIT,
                                       (float)topHz, P0, P1, toValue(MARGIN, DEFS[MARGIN].max) * vLim, toValue(MARGIN, DEFS[MARGIN].max) * aLim);
           TrackResult r = track(m, outer, inner, b, aLim, vLim, g);
           CHECK(r.maxSpeed <= vLim + 1e-3);
           CHECK(r.minPos >= inner - 1e-3 && r.maxPos <= outer + 1e-3);
           if (m == DIP && base == topHz)
-            std::printf("  tune %s (%3d mm/s, %4d mm/s^2, gain %4.1f), dip 180 mm, boom %5.0f Hz: feasible %s, peak %.1f mm/s, max error %.1f mm\n",
-                        L.name, (int)L.v, (int)L.a, g, base, f.ok ? "yes" : "no ", r.maxSpeed, r.maxErr);
+            std::printf("  tune %s (%3d mm/s, %4d mm/s^2, gain %4.1f), dip %3.0f mm, boom %5.0f Hz: feasible %s, peak %.1f mm/s, max error %.1f mm\n",
+                        L.name, (int)L.v, (int)L.a, g, outer - inner, base, f.ok ? "yes" : "no ", r.maxSpeed, r.maxErr);
         }
   }
 #endif

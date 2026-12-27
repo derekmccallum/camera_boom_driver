@@ -8,7 +8,8 @@
 //
 // Sketch 15 (the tuning build): its carriage.h and diag.h keep every function and value tested here (it adds
 // acceleration-based helpers, tested in tools/tune_sim, and CARRIAGE_SPEED_MAX = 200 is now the DEFAULT of a
-// live setting), so this test is built against it too, unchanged.
+// live setting), so this test is built against it too. Only the longest travel and the seek limit differ:
+// 270 / 300 mm in sketch 14, 420 / 450 mm in sketch 15 (the user extended the travel to about 400 mm, 2026-12-27).
 //
 // Build and run (from the repository root), for sketch 14 and for sketch 15:
 //   g++ -std=c++17 -O2 -Wall -Wextra -Isketches/14_boom_radius_profile \
@@ -21,6 +22,13 @@
 #include <cstring>
 #include "carriage.h"
 #include "diag.h"
+
+// Expected travel limits: sketch 15 (it has tune.h) or sketch 14. TEST_TRAVEL_MM is the travel as built.
+#if __has_include("tune.h")
+static const float WANT_MAX_TRAVEL_MM = 420.0f, WANT_MAX_SEEK_MM = 450.0f, TEST_TRAVEL_MM = 400.0f;
+#else
+static const float WANT_MAX_TRAVEL_MM = 270.0f, WANT_MAX_SEEK_MM = 300.0f, TEST_TRAVEL_MM = 250.0f;
+#endif
 
 static int g_fail = 0, g_run = 0;
 #define CHECK(cond) do { g_run++; if (!(cond)) { g_fail++; std::printf("FAIL line %d: %s\n", __LINE__, #cond); } } while (0)
@@ -45,7 +53,7 @@ int main() {
   CHECK(near(stepsToMm(8000), 150.0, 1e-4));
   CHECK(near(stepsToMm(1), 0.01875, 1e-6));
   // Rounding to the nearest step: never more than half a step (0.0094 mm) out.
-  for (float mm = -300.0f; mm <= 300.0f; mm += 0.037f) CHECK(std::fabs(stepsToMm(mmToSteps(mm)) - mm) <= 0.5 / CARRIAGE_STEPS_PER_MM + 1e-4);
+  for (float mm = -WANT_MAX_SEEK_MM; mm <= WANT_MAX_SEEK_MM; mm += 0.037f) CHECK(std::fabs(stepsToMm(mmToSteps(mm)) - mm) <= 0.5 / CARRIAGE_STEPS_PER_MM + 1e-4);
   for (int32_t s = -30000; s <= 30000; s += 7) CHECK(std::abs(mmToSteps(stepsToMm(s)) - s) <= 1);
 
   // Radius: RADIUS_AT_IN_END_MM is 0 (TBD) so radius == position here; the round trip holds for any value.
@@ -90,12 +98,26 @@ int main() {
     CHECK(c >= inPos() && c <= outPos(travel));
     CHECK(clampTarget(c, travel) == c);   // idempotent
   }
-  // Travel limits (20 mm to 270 mm).
+  // The same rules at the travel as built (sketch 15: 400 mm = 21333 steps, working range 5 to 395 mm).
+  {
+    int32_t built = mmToSteps(TEST_TRAVEL_MM);
+    CHECK(travelOk(built));
+    CHECK(near(stepsToMm(outPos(built)), TEST_TRAVEL_MM - CARRIAGE_END_MARGIN_MM, 0.02));
+    CHECK(near(stepsToMm(midPos(built)), TEST_TRAVEL_MM / 2, 0.02));
+    CHECK(clampTarget(mmToSteps(TEST_TRAVEL_MM), built) == outPos(built));
+    CHECK(clampTarget(mmToSteps(TEST_TRAVEL_MM - 20.0f), built) == mmToSteps(TEST_TRAVEL_MM - 20.0f));
+  }
+  // Seek limit: longer than the longest allowed travel. A seek has no time limit, so this is only for the record.
+  CHECK(CARRIAGE_MAX_SEEK_MM == WANT_MAX_SEEK_MM && CARRIAGE_MAX_SEEK_MM > CARRIAGE_MAX_TRAVEL_MM);
+  std::printf("  longest seek: %.0f mm at %.0f mm/s = %.1f s\n", (double)CARRIAGE_MAX_SEEK_MM, (double)CARRIAGE_SEEK_SPEED_MMPS,
+              (double)moveSeconds((float)mmToSteps(CARRIAGE_MAX_SEEK_MM), speedHz(CARRIAGE_SEEK_SPEED_MMPS)));
+  // Travel limits (20 mm to 270 mm in sketch 14, 420 mm in sketch 15).
+  CHECK(CARRIAGE_MAX_TRAVEL_MM == WANT_MAX_TRAVEL_MM);
   CHECK(!travelOk(mmToSteps(19.9f)));
   CHECK(travelOk(mmToSteps(20.0f)));
   CHECK(travelOk(mmToSteps(250.0f)));
-  CHECK(travelOk(mmToSteps(270.0f)));
-  CHECK(!travelOk(mmToSteps(270.1f)));
+  CHECK(travelOk(mmToSteps(WANT_MAX_TRAVEL_MM)));
+  CHECK(!travelOk(mmToSteps(WANT_MAX_TRAVEL_MM + 0.1f)));
   CHECK(!travelOk(0));
   // Even the shortest allowed travel leaves a working range.
   CHECK(outPos(mmToSteps(CARRIAGE_MIN_TRAVEL_MM)) > inPos());
@@ -125,8 +147,11 @@ int main() {
   CHECK(!parseIntInRange("x", SMIN, SMAX, l));
   CHECK(parsePositionMm("0", d) && d == 0.0);
   CHECK(parsePositionMm("125.25", d) && near(d, 125.25, 1e-9));
-  CHECK(parsePositionMm("270", d));
-  CHECK(!parsePositionMm("270.5", d));
+  char num[16];
+  std::snprintf(num, sizeof num, "%.1f", (double)WANT_MAX_TRAVEL_MM);
+  CHECK(parsePositionMm(num, d) && near(d, WANT_MAX_TRAVEL_MM, 1e-6));
+  std::snprintf(num, sizeof num, "%.1f", (double)WANT_MAX_TRAVEL_MM + 0.5);
+  CHECK(!parsePositionMm(num, d));
   CHECK(!parsePositionMm("-0.5", d));
   CHECK(!parsePositionMm("abc", d));
 
