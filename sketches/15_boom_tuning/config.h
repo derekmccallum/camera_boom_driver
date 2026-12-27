@@ -4,7 +4,8 @@
 // (web sliders, saved in NVS on request): see "Live tuning settings" at the end. The constants those
 // settings replace keep their sketch 14 names and values below and are now only the DEFAULTS of the live
 // settings (the page's "Settings for config.h" output prints lines with the same names, ready to paste).
-// Every SAFETY value (sensors, margins, seek limits, timeouts, DIAG) is sketch 14's, unchanged.
+// Every SAFETY value (sensors, margins, seek limits, timeouts, DIAG) is sketch 14's, unchanged, except the
+// carriage travel and seek limits (CARRIAGE_MAX_TRAVEL_MM, CARRIAGE_MAX_SEEK_MM), raised 2026-12-27 for the longer arm travel.
 // Every CARRIAGE_ value is marked calculated, assumed or measured: nothing for the carriage is measured yet.
 // Network name and passwords live in secrets.h (gitignored).
 #pragma once
@@ -350,9 +351,12 @@ constexpr uint32_t CARRIAGE_ENABLE_SETTLE_MS = 20;
 // The working range is the measured sensor-to-sensor travel minus this margin at EACH end, so
 // normal moves never touch a sensor (the sensors are only a safety trip). 5 mm = 267 steps at 53.333 steps/mm.
 constexpr float CARRIAGE_END_MARGIN_MM = 5.0f;
-constexpr float CARRIAGE_MAX_SEEK_MM   = 300.0f;   // a seek longer than this is a fault
+// A seek longer than CARRIAGE_MAX_SEEK_MM is a fault (was 300). There is no time limit on a seek, only this distance:
+// 450 mm at CARRIAGE_SEEK_SPEED_MMPS (20 mm/s) takes about 23 s.
+constexpr float CARRIAGE_MAX_SEEK_MM   = 450.0f;
 constexpr float CARRIAGE_MIN_TRAVEL_MM = 20.0f;    // measured travel outside min..max is a fault
-constexpr float CARRIAGE_MAX_TRAVEL_MM = 270.0f;   // the mechanics allow no more than 250 mm (user)
+// The user extended the travel (IN to OUT sensor) to about 400 mm (2026-12-27); 420 = that plus 20 mm. Was 270.
+constexpr float CARRIAGE_MAX_TRAVEL_MM = 420.0f;
 // ASSUMED: a sensor we are leaving must clear within this distance, or the direction is wrong.
 constexpr float CARRIAGE_LEAVE_MAX_MM = 10.0f;
 // At an unexpected sensor trip the position is re-zeroed to the sensor's known position if it
